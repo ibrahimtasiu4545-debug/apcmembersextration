@@ -1,0 +1,721 @@
+"""SQLite database repository for extraction jobs, members, checkpoints, failures, reports, and audit logs."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from app.config.constants import JobStatus
+from app.models.job import ExtractionConfig, ExtractionJob, FailedRecord, PageCheckpoint
+from app.models.member import MemberRecord, utc_now_iso
+
+
+class DatabaseManager:
+    """Thread-safe SQLite manager for application state and extraction data."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._initialize_schema()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _initialize_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS extraction_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    job_name TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    current_lga TEXT,
+                    current_ward TEXT,
+                    current_polling_unit TEXT,
+                    current_ward_index INTEGER DEFAULT 0,
+                    total_wards_in_lga INTEGER DEFAULT 0,
+                    wards_covered_total INTEGER DEFAULT 0,
+                    current_page INTEGER DEFAULT 0,
+                    total_pages_estimated INTEGER DEFAULT 0,
+                    pages_completed INTEGER DEFAULT 0,
+                    polling_units_completed INTEGER DEFAULT 0,
+                    total_polling_units_estimated INTEGER DEFAULT 0,
+                    records_discovered INTEGER DEFAULT 0,
+                    records_saved INTEGER DEFAULT 0,
+                    duplicates_detected INTEGER DEFAULT 0,
+                    failed_records_count INTEGER DEFAULT 0,
+                    job_output_dir TEXT DEFAULT '',
+                    error_message TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS members (
+                    job_id TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    first_name TEXT,
+                    middle_name TEXT,
+                    last_name TEXT,
+                    full_name TEXT,
+                    title TEXT,
+                    gender TEXT,
+                    date_of_birth TEXT,
+                    marital_status TEXT,
+                    phone TEXT,
+                    alternate_phone TEXT,
+                    email TEXT,
+                    address TEXT,
+                    occupation TEXT,
+                    religion TEXT,
+                    tribe TEXT,
+                    state TEXT,
+                    lga TEXT,
+                    ward TEXT,
+                    polling_unit TEXT,
+                    inec_id TEXT,
+                    registration_date TEXT,
+                    payment_status TEXT,
+                    bank TEXT,
+                    account_name TEXT,
+                    account_number TEXT,
+                    photo_filename TEXT,
+                    photo_relative_path TEXT,
+                    extracted_at TEXT NOT NULL,
+                    source_portal TEXT,
+                    detail_extracted INTEGER DEFAULT 0,
+                    PRIMARY KEY (job_id, member_id),
+                    FOREIGN KEY (job_id) REFERENCES extraction_jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_members_lga_ward ON members(job_id, lga, ward);
+                CREATE INDEX IF NOT EXISTS idx_members_member_id ON members(member_id);
+
+                CREATE TABLE IF NOT EXISTS page_checkpoints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    lga TEXT NOT NULL,
+                    ward TEXT NOT NULL,
+                    page_number INTEGER NOT NULL,
+                    records_found INTEGER DEFAULT 0,
+                    records_saved INTEGER DEFAULT 0,
+                    duplicates_detected INTEGER DEFAULT 0,
+                    errors_count INTEGER DEFAULT 0,
+                    processed_at TEXT NOT NULL,
+                    UNIQUE (job_id, lga, ward, page_number),
+                    FOREIGN KEY (job_id) REFERENCES extraction_jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS failed_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    member_id TEXT,
+                    lga TEXT,
+                    ward TEXT,
+                    page_number INTEGER DEFAULT 0,
+                    stage TEXT NOT NULL,
+                    error_message TEXT NOT NULL,
+                    retry_count INTEGER DEFAULT 0,
+                    resolved INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (job_id) REFERENCES extraction_jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS generated_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    report_type TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    coverage TEXT DEFAULT '',
+                    record_count INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (job_id) REFERENCES extraction_jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    scope_summary TEXT,
+                    fields_summary TEXT,
+                    status TEXT,
+                    report_locations TEXT,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            # Safe additive migrations for existing DBs
+            existing_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(extraction_jobs)").fetchall()
+            }
+            for col_name, col_def in (
+                ("current_polling_unit", "TEXT"),
+                ("current_ward_index", "INTEGER DEFAULT 0"),
+                ("total_wards_in_lga", "INTEGER DEFAULT 0"),
+                ("wards_covered_total", "INTEGER DEFAULT 0"),
+                ("polling_units_completed", "INTEGER DEFAULT 0"),
+                ("total_polling_units_estimated", "INTEGER DEFAULT 0"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE extraction_jobs ADD COLUMN {col_name} {col_def}"
+                    )
+
+    # ---- Job Operations ----
+
+    def create_job(self, job: ExtractionJob) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO extraction_jobs (
+                    job_id, job_name, config_json, status, created_at, started_at,
+                    completed_at, current_lga, current_ward, current_page,
+                    total_pages_estimated, pages_completed, records_discovered,
+                    records_saved, duplicates_detected, failed_records_count,
+                    job_output_dir, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.job_id,
+                    job.config.job_name,
+                    json.dumps(job.config.to_dict()),
+                    job.status.value,
+                    job.created_at,
+                    job.started_at,
+                    job.completed_at,
+                    job.current_lga,
+                    job.current_ward,
+                    job.current_page,
+                    job.total_pages_estimated,
+                    job.pages_completed,
+                    job.records_discovered,
+                    job.records_saved,
+                    job.duplicates_detected,
+                    job.failed_records_count,
+                    job.job_output_dir,
+                    job.error_message,
+                ),
+            )
+
+    def update_job(self, job: ExtractionJob) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE extraction_jobs SET
+                    status = ?,
+                    started_at = ?,
+                    completed_at = ?,
+                    current_lga = ?,
+                    current_ward = ?,
+                    current_polling_unit = ?,
+                    current_ward_index = ?,
+                    total_wards_in_lga = ?,
+                    wards_covered_total = ?,
+                    current_page = ?,
+                    total_pages_estimated = ?,
+                    pages_completed = ?,
+                    polling_units_completed = ?,
+                    total_polling_units_estimated = ?,
+                    records_discovered = ?,
+                    records_saved = ?,
+                    duplicates_detected = ?,
+                    failed_records_count = ?,
+                    job_output_dir = ?,
+                    error_message = ?
+                WHERE job_id = ?
+                """,
+                (
+                    job.status.value,
+                    job.started_at,
+                    job.completed_at,
+                    job.current_lga,
+                    job.current_ward,
+                    job.current_polling_unit,
+                    job.current_ward_index,
+                    job.total_wards_in_lga,
+                    job.wards_covered_total,
+                    job.current_page,
+                    job.total_pages_estimated,
+                    job.pages_completed,
+                    job.polling_units_completed,
+                    job.total_polling_units_estimated,
+                    job.records_discovered,
+                    job.records_saved,
+                    job.duplicates_detected,
+                    job.failed_records_count,
+                    job.job_output_dir,
+                    job.error_message,
+                    job.job_id,
+                ),
+            )
+
+    def get_job(self, job_id: str) -> Optional[ExtractionJob]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            return self._row_to_job(row) if row else None
+
+    def list_jobs(self, limit: int = 100) -> list[ExtractionJob]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM extraction_jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [self._row_to_job(r) for r in rows]
+
+    def delete_job(self, job_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM extraction_jobs WHERE job_id = ?", (job_id,))
+
+    def next_job_sequence_number(self) -> int:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT job_id FROM extraction_jobs").fetchall()
+        max_num = 0
+        for r in rows:
+            jid = str(r["job_id"])
+            if jid.startswith("Extraction_Job_"):
+                tail = jid.replace("Extraction_Job_", "", 1)
+                if tail.isdigit():
+                    max_num = max(max_num, int(tail))
+        candidate = max(max_num + 1, len(rows) + 1)
+        while self.get_job(f"Extraction_Job_{candidate:03d}") is not None:
+            candidate += 1
+        return candidate
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> ExtractionJob:
+        cfg = ExtractionConfig.from_dict(json.loads(row["config_json"]))
+        return ExtractionJob(
+            job_id=row["job_id"],
+            config=cfg,
+            status=JobStatus(row["status"]),
+            created_at=row["created_at"],
+            started_at=row["started_at"],
+            completed_at=row["completed_at"],
+            current_lga=row["current_lga"],
+            current_ward=row["current_ward"],
+            current_polling_unit=row["current_polling_unit"] if "current_polling_unit" in row.keys() else None,
+            current_ward_index=row["current_ward_index"] if "current_ward_index" in row.keys() else 0,
+            total_wards_in_lga=row["total_wards_in_lga"] if "total_wards_in_lga" in row.keys() else 0,
+            wards_covered_total=row["wards_covered_total"] if "wards_covered_total" in row.keys() else 0,
+            current_page=row["current_page"],
+            total_pages_estimated=row["total_pages_estimated"],
+            pages_completed=row["pages_completed"],
+            polling_units_completed=row["polling_units_completed"] if "polling_units_completed" in row.keys() else 0,
+            total_polling_units_estimated=row["total_polling_units_estimated"] if "total_polling_units_estimated" in row.keys() else 0,
+            records_discovered=row["records_discovered"],
+            records_saved=row["records_saved"],
+            duplicates_detected=row["duplicates_detected"],
+            failed_records_count=row["failed_records_count"],
+            job_output_dir=row["job_output_dir"] or "",
+            error_message=row["error_message"],
+        )
+
+    # ---- Member Operations ----
+
+    def member_exists(self, job_id: str, member_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM members WHERE job_id = ? AND member_id = ?",
+                (job_id, member_id),
+            ).fetchone()
+            return row is not None
+
+    def upsert_member(self, job_id: str, record: MemberRecord) -> bool:
+        """Insert or update member. Returns True if newly inserted, False if duplicate updated."""
+        is_new = not self.member_exists(job_id, record.member_id)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO members (
+                    job_id, member_id, first_name, middle_name, last_name, full_name,
+                    title, gender, date_of_birth, marital_status, phone, alternate_phone,
+                    email, address, occupation, religion, tribe, state, lga, ward,
+                    polling_unit, inec_id, registration_date, payment_status,
+                    bank, account_name, account_number,
+                    photo_filename, photo_relative_path, extracted_at, source_portal, detail_extracted
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, member_id) DO UPDATE SET
+                    first_name = COALESCE(excluded.first_name, members.first_name),
+                    middle_name = COALESCE(excluded.middle_name, members.middle_name),
+                    last_name = COALESCE(excluded.last_name, members.last_name),
+                    full_name = COALESCE(excluded.full_name, members.full_name),
+                    title = COALESCE(excluded.title, members.title),
+                    gender = COALESCE(excluded.gender, members.gender),
+                    date_of_birth = COALESCE(excluded.date_of_birth, members.date_of_birth),
+                    marital_status = COALESCE(excluded.marital_status, members.marital_status),
+                    phone = COALESCE(excluded.phone, members.phone),
+                    alternate_phone = COALESCE(excluded.alternate_phone, members.alternate_phone),
+                    email = COALESCE(excluded.email, members.email),
+                    address = COALESCE(excluded.address, members.address),
+                    occupation = COALESCE(excluded.occupation, members.occupation),
+                    religion = COALESCE(excluded.religion, members.religion),
+                    tribe = COALESCE(excluded.tribe, members.tribe),
+                    state = COALESCE(excluded.state, members.state),
+                    lga = COALESCE(excluded.lga, members.lga),
+                    ward = COALESCE(excluded.ward, members.ward),
+                    polling_unit = COALESCE(excluded.polling_unit, members.polling_unit),
+                    inec_id = COALESCE(excluded.inec_id, members.inec_id),
+                    registration_date = COALESCE(excluded.registration_date, members.registration_date),
+                    payment_status = COALESCE(excluded.payment_status, members.payment_status),
+                    bank = COALESCE(excluded.bank, members.bank),
+                    account_name = COALESCE(excluded.account_name, members.account_name),
+                    account_number = COALESCE(excluded.account_number, members.account_number),
+                    photo_filename = COALESCE(excluded.photo_filename, members.photo_filename),
+                    photo_relative_path = COALESCE(excluded.photo_relative_path, members.photo_relative_path),
+                    extracted_at = excluded.extracted_at,
+                    source_portal = COALESCE(excluded.source_portal, members.source_portal),
+                    detail_extracted = MAX(members.detail_extracted, excluded.detail_extracted)
+                """,
+                (
+                    job_id,
+                    record.member_id,
+                    record.first_name,
+                    record.middle_name,
+                    record.last_name,
+                    record.full_name,
+                    record.title,
+                    record.gender,
+                    record.date_of_birth,
+                    record.marital_status,
+                    record.phone,
+                    record.alternate_phone,
+                    record.email,
+                    record.address,
+                    record.occupation,
+                    record.religion,
+                    record.tribe,
+                    record.state,
+                    record.lga,
+                    record.ward,
+                    record.polling_unit,
+                    record.inec_id,
+                    record.registration_date,
+                    record.payment_status,
+                    record.bank,
+                    record.account_name,
+                    record.account_number,
+                    record.photo_filename,
+                    record.photo_relative_path,
+                    record.extracted_at,
+                    record.source_portal,
+                    1 if record.detail_extracted else 0,
+                ),
+            )
+        return is_new
+
+    def get_members(
+        self,
+        job_id: Optional[str] = None,
+        lga: Optional[str] = None,
+        ward: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = 5000,
+        offset: int = 0,
+    ) -> list[MemberRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if lga:
+            clauses.append("lga = ?")
+            params.append(lga)
+        if ward:
+            clauses.append("ward = ?")
+            params.append(ward)
+        if search:
+            clauses.append(
+                "(member_id LIKE ? OR full_name LIKE ? OR first_name LIKE ? OR last_name LIKE ? OR phone LIKE ?)"
+            )
+            like = f"%{search}%"
+            params.extend([like, like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"SELECT * FROM members {where_sql} ORDER BY lga, ward, polling_unit, member_id LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._row_to_member(r) for r in rows]
+
+    @staticmethod
+    def _row_to_member(row: sqlite3.Row) -> MemberRecord:
+        return MemberRecord(
+            member_id=row["member_id"],
+            first_name=row["first_name"],
+            middle_name=row["middle_name"],
+            last_name=row["last_name"],
+            full_name=row["full_name"],
+            title=row["title"],
+            gender=row["gender"],
+            date_of_birth=row["date_of_birth"],
+            marital_status=row["marital_status"],
+            phone=row["phone"],
+            alternate_phone=row["alternate_phone"],
+            email=row["email"],
+            address=row["address"],
+            occupation=row["occupation"],
+            religion=row["religion"],
+            tribe=row["tribe"],
+            state=row["state"],
+            lga=row["lga"],
+            ward=row["ward"],
+            polling_unit=row["polling_unit"],
+            inec_id=row["inec_id"],
+            registration_date=row["registration_date"],
+            payment_status=row["payment_status"],
+            bank=row["bank"],
+            account_name=row["account_name"],
+            account_number=row["account_number"],
+            photo_filename=row["photo_filename"],
+            photo_relative_path=row["photo_relative_path"],
+            extraction_job_id=row["job_id"],
+            extracted_at=row["extracted_at"],
+            source_portal=row["source_portal"],
+            detail_extracted=bool(row["detail_extracted"]),
+        )
+
+    # ---- Checkpoints & Failures ----
+
+    def save_page_checkpoint(self, cp: PageCheckpoint) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO page_checkpoints (
+                    job_id, lga, ward, page_number, records_found,
+                    records_saved, duplicates_detected, errors_count, processed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, lga, ward, page_number) DO UPDATE SET
+                    records_found = excluded.records_found,
+                    records_saved = excluded.records_saved,
+                    duplicates_detected = excluded.duplicates_detected,
+                    errors_count = excluded.errors_count,
+                    processed_at = excluded.processed_at
+                """,
+                (
+                    cp.job_id,
+                    cp.lga,
+                    cp.ward,
+                    cp.page_number,
+                    cp.records_found,
+                    cp.records_saved,
+                    cp.duplicates_detected,
+                    cp.errors_count,
+                    cp.processed_at,
+                ),
+            )
+
+    def get_completed_pages(self, job_id: str, lga: str, ward: str) -> set[int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT page_number FROM page_checkpoints WHERE job_id = ? AND lga = ? AND ward = ? AND page_number > 0",
+                (job_id, lga, ward),
+            ).fetchall()
+            return {int(r["page_number"]) for r in rows}
+
+    def mark_scope_completed(self, job_id: str, lga: str, scope_key: str) -> None:
+        """Record sentinel page_number = -1 to mark an entire PU/demographic pass completed for fast resume."""
+        self.save_page_checkpoint(
+            PageCheckpoint(
+                job_id=job_id,
+                lga=lga,
+                ward=scope_key,
+                page_number=-1,
+                records_found=0,
+                records_saved=0,
+                duplicates_detected=0,
+                errors_count=0,
+            )
+        )
+
+    def is_scope_completed(self, job_id: str, lga: str, scope_key: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM page_checkpoints WHERE job_id = ? AND lga = ? AND ward = ? AND page_number = -1",
+                (job_id, lga, scope_key),
+            ).fetchone()
+            return row is not None
+
+    def record_failure(self, failure: FailedRecord) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO failed_records (
+                    job_id, member_id, lga, ward, page_number, stage,
+                    error_message, retry_count, resolved, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    failure.job_id,
+                    failure.member_id,
+                    failure.lga,
+                    failure.ward,
+                    failure.page_number,
+                    failure.stage,
+                    failure.error_message,
+                    failure.retry_count,
+                    1 if failure.resolved else 0,
+                    failure.created_at,
+                ),
+            )
+
+    def get_failed_records(self, job_id: Optional[str] = None) -> list[FailedRecord]:
+        with self._connect() as conn:
+            if job_id:
+                rows = conn.execute(
+                    "SELECT * FROM failed_records WHERE job_id = ? ORDER BY created_at DESC",
+                    (job_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM failed_records ORDER BY created_at DESC LIMIT 500"
+                ).fetchall()
+            return [
+                FailedRecord(
+                    job_id=r["job_id"],
+                    member_id=r["member_id"],
+                    lga=r["lga"],
+                    ward=r["ward"],
+                    page_number=r["page_number"],
+                    stage=r["stage"],
+                    error_message=r["error_message"],
+                    retry_count=r["retry_count"],
+                    resolved=bool(r["resolved"]),
+                    created_at=r["created_at"],
+                )
+                for r in rows
+            ]
+
+    # ---- Reports & Audit Log ----
+
+    def record_generated_report(
+        self,
+        job_id: str,
+        report_type: str,
+        file_path: str,
+        coverage: str = "",
+        record_count: int = 0,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO generated_reports (
+                    job_id, report_type, file_path, coverage, record_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (job_id, report_type, file_path, coverage, record_count, utc_now_iso()),
+            )
+
+    def list_generated_reports(self, job_id: Optional[str] = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if job_id:
+                rows = conn.execute(
+                    "SELECT * FROM generated_reports WHERE job_id = ? ORDER BY created_at DESC",
+                    (job_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM generated_reports ORDER BY created_at DESC LIMIT 500"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_audit_entry(
+        self,
+        actor: str,
+        action: str,
+        job_id: Optional[str] = None,
+        scope_summary: str = "",
+        fields_summary: str = "",
+        status: str = "",
+        report_locations: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    job_id, actor, action, scope_summary, fields_summary,
+                    status, report_locations, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    actor,
+                    action,
+                    scope_summary,
+                    fields_summary,
+                    status,
+                    report_locations,
+                    utc_now_iso(),
+                ),
+            )
+
+    def list_audit_entries(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---- Dashboard Metrics (100% live DB-backed, never hardcoded) ----
+
+    def get_dashboard_stats(self) -> dict[str, int]:
+        with self._connect() as conn:
+            records_extracted = conn.execute(
+                "SELECT COUNT(DISTINCT member_id) FROM members"
+            ).fetchone()[0]
+            total_processed = conn.execute(
+                "SELECT COALESCE(SUM(records_discovered), 0) FROM extraction_jobs"
+            ).fetchone()[0]
+            lgas_covered = conn.execute(
+                "SELECT COUNT(DISTINCT lga) FROM members WHERE lga IS NOT NULL AND lga != ''"
+            ).fetchone()[0]
+            wards_processed = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT lga, ward FROM members WHERE ward IS NOT NULL AND ward != '')"
+            ).fetchone()[0]
+            completed_jobs = conn.execute(
+                "SELECT COUNT(*) FROM extraction_jobs WHERE status IN (?, ?)",
+                (JobStatus.COMPLETED.value, JobStatus.COMPLETED_WITH_ERRORS.value),
+            ).fetchone()[0]
+            failed_records = conn.execute(
+                "SELECT COUNT(*) FROM failed_records WHERE resolved = 0"
+            ).fetchone()[0]
+            pending_jobs = conn.execute(
+                "SELECT COUNT(*) FROM extraction_jobs WHERE status IN (?, ?, ?)",
+                (JobStatus.PENDING.value, JobStatus.PAUSED.value, JobStatus.RUNNING.value),
+            ).fetchone()[0]
+            available_reports = conn.execute(
+                "SELECT COUNT(*) FROM generated_reports"
+            ).fetchone()[0]
+
+            return {
+                "records_extracted": int(records_extracted or 0),
+                "total_processed": int(total_processed or 0),
+                "lgas_covered": int(lgas_covered or 0),
+                "wards_processed": int(wards_processed or 0),
+                "completed_jobs": int(completed_jobs or 0),
+                "failed_records": int(failed_records or 0),
+                "pending_jobs": int(pending_jobs or 0),
+                "available_reports": int(available_reports or 0),
+            }

@@ -1,0 +1,29 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Local application data, credentials, sessions, databases, and logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.cred.enc
+.cred.key
+session_state.json
+
+# Exported membership records, photos, and reports
+APC_Membership_Exports/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
