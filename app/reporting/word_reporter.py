@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -12,10 +15,12 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+from PIL import Image
 
 from app.config.constants import FIELD_LABELS, WordReportMode
 from app.models.job import ExtractionJob
 from app.models.member import MemberRecord, utc_now_iso
+from app.storage.json_store import get_job_lga_prefix, safe_folder_name
 
 
 def _add_page_number_footer(section) -> None:
@@ -91,6 +96,15 @@ class WordReporter:
     PRIMARY_COLOR = RGBColor(0x0B, 0x5D, 0x3B)
     TEXT_DARK = RGBColor(0x11, 0x18, 0x27)
     TEXT_MUTED = RGBColor(0x6B, 0x72, 0x80)
+    AGGREGATE_MAX_MEMBERS_PER_DOC = 2500
+    EMBED_PHOTO_MAX_BYTES = 40_000
+    EMBED_PHOTO_MAX_DIM = 320
+    EMBED_PHOTO_JPEG_QUALITY = 75
+
+    def __init__(self, max_members_per_doc: int = AGGREGATE_MAX_MEMBERS_PER_DOC) -> None:
+        self.max_members_per_doc = max(1, max_members_per_doc)
+        self._resized_photo_cache: dict[Path, bytes] = {}
+        self._photo_cache_lock = threading.Lock()
 
     def generate(
         self,
@@ -98,6 +112,7 @@ class WordReporter:
         members: list[MemberRecord],
         word_dir: Path,
         job_root_dir: Path,
+        on_progress: Optional[Callable[[int, str], None]] = None,
     ) -> list[dict[str, str]]:
         """Generate Word documents according to job.config.word_report_mode."""
         word_dir.mkdir(parents=True, exist_ok=True)
@@ -114,20 +129,102 @@ class WordReporter:
             ),
         )
 
+        # Compute full Polling Unit totals before any splitting so every part displays the true PU total
+        pu_totals: dict[tuple[str, str, str], int] = defaultdict(int)
+        for m in unique_members:
+            pu_totals[
+                (
+                    m.lga or "Unspecified LGA",
+                    m.ward or "Unspecified Ward",
+                    m.polling_unit or "Unspecified Polling Unit",
+                )
+            ] += 1
+
+        lga_prefix = get_job_lga_prefix(job, unique_members)
         generated: list[dict[str, str]] = []
         mode = job.config.word_report_mode
 
         if mode in (WordReportMode.AGGREGATE, WordReportMode.BOTH):
-            agg_path = word_dir / "APC_Membership_Report.docx"
-            self._build_photo_grid_register(job, unique_members, agg_path, job_root_dir)
-            generated.append(
-                {
-                    "path": str(agg_path),
-                    "coverage": self._scope_label(job),
-                    "report_type": "WORD_REGISTER",
-                    "count": str(len(unique_members)),
-                }
-            )
+            # Remove stale aggregate and split report files before writing fresh ones
+            for pattern in ("APC_Membership_Report*.docx", "*_APC_Membership_Report*.docx"):
+                for stale_file in word_dir.glob(pattern):
+                    if stale_file.is_file():
+                        stale_file.unlink()
+
+            if len(unique_members) <= self.max_members_per_doc:
+                agg_path = word_dir / f"{lga_prefix}_APC_Membership_Report.docx"
+                if on_progress:
+                    on_progress(10, "Building Word register...")
+                self._build_photo_grid_register(
+                    job,
+                    unique_members,
+                    agg_path,
+                    job_root_dir,
+                    pu_totals=pu_totals,
+                )
+                generated.append(
+                    {
+                        "path": str(agg_path),
+                        "coverage": self._scope_label(job),
+                        "report_type": "WORD_REGISTER",
+                        "count": str(len(unique_members)),
+                    }
+                )
+                if on_progress:
+                    on_progress(100, "Word register complete")
+            else:
+                by_ward: dict[tuple[str, str], list[MemberRecord]] = defaultdict(list)
+                for m in unique_members:
+                    by_ward[(m.lga or "Unspecified_LGA", m.ward or "Unspecified_Ward")].append(m)
+
+                tasks: list[tuple[list[MemberRecord], Path, str]] = []
+                for (lga_name, ward_name), ward_members in sorted(by_ward.items()):
+                    chunks = self._split_ward_members_by_pu(ward_members, self.max_members_per_doc)
+                    safe_lga = safe_folder_name(lga_name)
+                    safe_ward = safe_folder_name(ward_name)
+                    base_name = f"{safe_lga}_{safe_ward}_APC_Membership_Report"
+                    total_parts = len(chunks)
+                    for part_idx, chunk in enumerate(chunks, start=1):
+                        suffix = f"_Part_{part_idx}" if total_parts > 1 else ""
+                        part_path = word_dir / f"{base_name}{suffix}.docx"
+                        cov = (
+                            f"{lga_name} / {ward_name} (Part {part_idx}/{total_parts})"
+                            if total_parts > 1
+                            else f"{lga_name} / {ward_name}"
+                        )
+                        tasks.append((chunk, part_path, cov))
+
+                total_tasks = len(tasks)
+                completed_tasks = 0
+
+                def _build_task(task: tuple[list[MemberRecord], Path, str]) -> dict[str, str]:
+                    nonlocal completed_tasks
+                    chunk, part_path, cov = task
+                    self._build_photo_grid_register(
+                        job,
+                        chunk,
+                        part_path,
+                        job_root_dir,
+                        pu_totals=pu_totals,
+                    )
+                    with self._photo_cache_lock:
+                        completed_tasks += 1
+                        done = completed_tasks
+                    if on_progress:
+                        pct = int((done / max(1, total_tasks)) * 100)
+                        on_progress(pct, f"Building Word registers ({done}/{total_tasks})...")
+                    return {
+                        "path": str(part_path),
+                        "coverage": cov,
+                        "report_type": "WORD_REGISTER",
+                        "count": str(len(chunk)),
+                    }
+
+                if len(tasks) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as executor:
+                        generated.extend(list(executor.map(_build_task, tasks)))
+                elif tasks:
+                    generated.append(_build_task(tasks[0]))
 
         if mode in (WordReportMode.INDIVIDUAL_PROFILES, WordReportMode.BOTH):
             profile_files = self._build_batched_profiles(
@@ -136,7 +233,7 @@ class WordReporter:
             generated.extend(profile_files)
 
             if len(profile_files) > 1:
-                index_path = word_dir / "Profiles_Index.docx"
+                index_path = word_dir / f"{lga_prefix}_Profiles_Index.docx"
                 self._build_profiles_index(job, profile_files, index_path)
                 generated.append(
                     {
@@ -177,6 +274,7 @@ class WordReporter:
         members: list[MemberRecord],
         output_path: Path,
         job_root_dir: Path,
+        pu_totals: Optional[dict[tuple[str, str, str], int]] = None,
     ) -> None:
         """Build 2-column, 10-member-per-page photo card register grouped by LGA -> Ward -> Polling Unit."""
         doc = self._init_register_document()
@@ -202,6 +300,11 @@ class WordReporter:
         first_page = True
 
         for (lga_name, ward_name, pu_name), group_members in sorted(grouped.items()):
+            pu_total = (
+                pu_totals.get((lga_name, ward_name, pu_name), len(group_members))
+                if pu_totals
+                else len(group_members)
+            )
             # 10 members per page (5 rows x 2 columns)
             for start in range(0, len(group_members), 10):
                 if not first_page:
@@ -215,6 +318,7 @@ class WordReporter:
                     lga=lga_name,
                     ward=ward_name,
                     polling_unit=pu_name,
+                    total_pu_members=pu_total,
                 )
                 self._add_two_column_cards_table(
                     doc=doc,
@@ -233,6 +337,7 @@ class WordReporter:
         lga: str,
         ward: str,
         polling_unit: str,
+        total_pu_members: int,
     ) -> None:
         p1 = doc.add_paragraph()
         p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -257,7 +362,7 @@ class WordReporter:
         p_meta.paragraph_format.space_after = Pt(4)
         r_meta = p_meta.add_run(
             f"State: {state}   |   LGA: {lga}   |   Ward: {ward}\n"
-            f"PU: {polling_unit}"
+            f"PU: {polling_unit}   |   Total Members: {total_pu_members:,}"
         )
         r_meta.font.size = Pt(8.5)
         r_meta.bold = True
@@ -295,6 +400,36 @@ class WordReporter:
             empty_cell.width = Inches(3.8)
             empty_cell.text = ""
 
+    @staticmethod
+    def _split_ward_members_by_pu(
+        ward_members: list[MemberRecord],
+        max_per_doc: int,
+    ) -> list[list[MemberRecord]]:
+        """Split a ward's members into chunks of at most max_per_doc, preferring PU boundaries."""
+        by_pu: dict[str, list[MemberRecord]] = defaultdict(list)
+        for m in ward_members:
+            by_pu[m.polling_unit or "Unspecified Polling Unit"].append(m)
+
+        chunks: list[list[MemberRecord]] = []
+        current_chunk: list[MemberRecord] = []
+
+        for _pu_name, pu_members in sorted(by_pu.items()):
+            if len(pu_members) > max_per_doc:
+                if current_chunk:
+                    chunks.append(current_chunk)
+                    current_chunk = []
+                for start in range(0, len(pu_members), max_per_doc):
+                    chunks.append(pu_members[start : start + max_per_doc])
+            elif current_chunk and len(current_chunk) + len(pu_members) > max_per_doc:
+                chunks.append(current_chunk)
+                current_chunk = list(pu_members)
+            else:
+                current_chunk.extend(pu_members)
+
+        if current_chunk:
+            chunks.append(current_chunk)
+        return chunks
+
     def _populate_member_card_cell(
         self,
         cell,
@@ -321,13 +456,13 @@ class WordReporter:
         _set_cell_margins(info_cell, top=10, bottom=10, left=20, right=10)
 
         # Photo
-        photo_path = self._resolve_photo_path(member, job_root_dir)
+        photo_source = self._get_photo_source(member, job_root_dir)
         p_img = photo_cell.paragraphs[0]
         p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p_img.paragraph_format.space_before = Pt(0)
         p_img.paragraph_format.space_after = Pt(0)
-        if photo_path is not None:
-            p_img.add_run().add_picture(str(photo_path), width=Inches(0.92))
+        if photo_source is not None:
+            p_img.add_run().add_picture(photo_source, width=Inches(0.92))
         else:
             r_ph = p_img.add_run("[No Photo]")
             r_ph.italic = True
@@ -505,11 +640,11 @@ class WordReporter:
             top_table.alignment = WD_TABLE_ALIGNMENT.CENTER
             photo_cell, id_cell = top_table.rows[0].cells
 
-            photo_path = self._resolve_photo_path(m, job_root_dir)
-            if photo_path is not None:
+            photo_source = self._get_photo_source(m, job_root_dir)
+            if photo_source is not None:
                 p_img = photo_cell.paragraphs[0]
                 p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_img.add_run().add_picture(str(photo_path), width=Inches(1.35))
+                p_img.add_run().add_picture(photo_source, width=Inches(1.35))
             else:
                 p_placeholder = photo_cell.paragraphs[0]
                 p_placeholder.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -543,6 +678,47 @@ class WordReporter:
                 row[0].paragraphs[0].runs[0].bold = True
 
         doc.save(str(output_path))
+
+    def _get_photo_source(
+        self,
+        member: MemberRecord,
+        job_root_dir: Path,
+    ) -> Optional[str | io.BytesIO]:
+        """Return a file path or in-memory resized JPEG stream for embedding in Word docs."""
+        photo_path = self._resolve_photo_path(member, job_root_dir)
+        if photo_path is None:
+            return None
+        try:
+            if photo_path.stat().st_size <= self.EMBED_PHOTO_MAX_BYTES:
+                return str(photo_path)
+        except OSError:
+            return None
+
+        with self._photo_cache_lock:
+            cached = self._resized_photo_cache.get(photo_path)
+        if cached is not None:
+            return io.BytesIO(cached)
+
+        try:
+            with Image.open(photo_path) as img:
+                img.thumbnail(
+                    (self.EMBED_PHOTO_MAX_DIM, self.EMBED_PHOTO_MAX_DIM),
+                    Image.Resampling.LANCZOS,
+                )
+                rgb = img.convert("RGB")
+                buf = io.BytesIO()
+                rgb.save(
+                    buf,
+                    format="JPEG",
+                    quality=self.EMBED_PHOTO_JPEG_QUALITY,
+                    optimize=True,
+                )
+                data = buf.getvalue()
+                with self._photo_cache_lock:
+                    self._resized_photo_cache[photo_path] = data
+                return io.BytesIO(data)
+        except Exception:
+            return str(photo_path)
 
     @staticmethod
     def _resolve_photo_path(member: MemberRecord, job_root_dir: Path) -> Optional[Path]:

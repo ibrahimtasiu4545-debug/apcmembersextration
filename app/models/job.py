@@ -63,7 +63,11 @@ class ExtractionConfig:
     @classmethod
     def from_dict(cls, raw: dict) -> "ExtractionConfig":
         data = dict(raw)
-        data["output_formats"] = [OutputFormat(f) for f in data.get("output_formats", ["JSON"])]
+        raw_formats = data.get("output_formats")
+        if raw_formats is None:
+            data["output_formats"] = [OutputFormat.JSON]
+        else:
+            data["output_formats"] = [OutputFormat(f) for f in raw_formats]
         data["word_report_mode"] = WordReportMode(data.get("word_report_mode", "AGGREGATE"))
         return cls(**data)
 

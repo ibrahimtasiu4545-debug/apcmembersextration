@@ -577,9 +577,6 @@ class ExtractionSetupPage(QWidget):
             formats.append(OutputFormat.EXCEL)
         if self.chk_word.isChecked():
             formats.append(OutputFormat.WORD)
-        if not formats:
-            QMessageBox.warning(self, "No Output Format", "Select at least one output format.")
-            return None
 
         wards_by_lga: dict[str, list[str]] = {}
         raw_wards = [w.strip() for w in self.ed_wards.text().split(",") if w.strip()]
@@ -645,6 +642,11 @@ class ExtractionSetupPage(QWidget):
             demo_desc = "Quotas/PU: " + "; ".join(q_strs)
         else:
             demo_desc = f"Gender: {cfg.gender or 'All'} | Age: All"
+        outputs_desc = (
+            ", ".join(f.value for f in cfg.output_formats)
+            if cfg.output_formats
+            else "Database Only (export later in Download Records)"
+        )
         self.lbl_summary.setText(
             f"<b>Portal:</b> {cfg.portal_url}<br>"
             f"<b>Geographical Scope:</b> {cfg.state} — {lga_desc}<br>"
@@ -652,7 +654,7 @@ class ExtractionSetupPage(QWidget):
             f"<b>Organization:</b> LGA → Ward → Polling Unit ({pu_desc})<br>"
             f"<b>Selected Fields ({len(cfg.selected_fields)}):</b> {', '.join(cfg.selected_fields)}<br>"
             f"<b>Extraction Scope:</b> {limit_desc}<br>"
-            f"<b>Outputs:</b> {', '.join(f.value for f in cfg.output_formats)}<br>"
+            f"<b>Outputs:</b> {outputs_desc}<br>"
             f"<b>Destination:</b> {cfg.destination_dir}"
         )
 

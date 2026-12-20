@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QThread
+from PySide6.QtCore import QThread, QTimer
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -38,7 +39,13 @@ from app.ui.pages.settings_page import SettingsPage
 class MainWindow(QMainWindow):
     """Main desktop window hosting sidebar navigation and stacked application pages."""
 
-    def __init__(self, db: DatabaseManager, settings: AppSettings, cred_mgr: CredentialManager) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        settings: AppSettings,
+        cred_mgr: CredentialManager,
+        auto_start_preset: Optional[str] = None,
+    ) -> None:
         super().__init__()
         self.db = db
         self.settings = settings
@@ -49,6 +56,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{__app_name__} v{__version__}")
         self.resize(1340, 860)
         self._build_ui()
+
+        if auto_start_preset:
+            QTimer.singleShot(500, lambda: self._start_saved_preset(auto_start_preset))
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -155,6 +165,27 @@ class MainWindow(QMainWindow):
             return None
         return username, password
 
+    def _start_saved_preset(self, preset_name: str) -> None:
+        preset_file = get_default_data_dir() / "extraction_presets.json"
+        if not preset_file.is_file():
+            QMessageBox.warning(
+                self, "Preset Not Found", f"Saved presets file not found:\n{preset_file}"
+            )
+            return
+        try:
+            presets = json.loads(preset_file.read_text(encoding="utf-8"))
+            raw = presets.get(preset_name)
+            if not isinstance(raw, dict):
+                QMessageBox.warning(
+                    self, "Preset Not Found", f"Preset '{preset_name}' was not found."
+                )
+                return
+            cfg = ExtractionConfig.from_dict(raw)
+        except Exception as exc:
+            QMessageBox.critical(self, "Preset Load Error", f"Could not load '{preset_name}':\n{exc}")
+            return
+        self._start_new_extraction_job(cfg)
+
     def _start_new_extraction_job(self, config: ExtractionConfig) -> None:
         if self._worker_thread and self._worker_thread.isRunning():
             QMessageBox.warning(self, "Job Running", "An extraction job is already running.")
@@ -196,6 +227,7 @@ class MainWindow(QMainWindow):
             password=password,
         )
         self._worker.progress_updated.connect(self.page_jobs.bind_job)
+        self._worker.telemetry_updated.connect(self.page_jobs.bind_telemetry)
         self._worker.log_received.connect(self.page_jobs.append_log)
         self._worker.finished.connect(self._on_job_finished)
         self._worker.error_occurred.connect(

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from app.browser.playwright_service import PlaywrightService
 from app.browser.portal_client import PortalClient
@@ -17,9 +18,11 @@ from app.core.exceptions import (
     VerificationRequiredError,
 )
 from app.core.logging_config import create_job_file_handler
+from app.extraction.concurrency import AdaptiveConcurrencyController
+from app.extraction.metrics import JobTelemetry, PerformanceMonitor, StageTimings, classify_error
 from app.extraction.quota_filter import apply_offline_quotas
 from app.extraction.validator import RecordValidator
-from app.models.job import ExtractionJob, FailedRecord, PageCheckpoint
+from app.models.job import ExtractionConfig, ExtractionJob, FailedRecord, PageCheckpoint
 from app.models.member import MemberRecord, utc_now_iso
 from app.reporting.excel_reporter import ExcelReporter
 from app.reporting.word_reporter import WordReporter
@@ -29,7 +32,9 @@ from app.storage.json_store import (
     JsonExporter,
     ensure_job_directory_structure,
     export_hierarchical_folders,
+    write_export_metadata,
 )
+from app.storage.photo_pipeline import PhotoPipeline
 
 logger = logging.getLogger("apc_system.engine")
 
@@ -42,11 +47,14 @@ class ExtractionEngine:
         db: DatabaseManager,
         exports_root: Path,
         session_state_path: Optional[Path] = None,
+        db_batch_size: int = 100,
     ) -> None:
         self.db = db
         self.exports_root = exports_root
         self.session_state_path = session_state_path
+        self.db_batch_size = max(1, db_batch_size)
         self.validator = RecordValidator()
+        self.last_timings: Optional[StageTimings] = None
         self._pause_requested = False
         self._cancel_requested = False
 
@@ -70,6 +78,7 @@ class ExtractionEngine:
         on_progress: Optional[Callable[[ExtractionJob], None]] = None,
         on_log: Optional[Callable[[str], None]] = None,
         on_verification_required: Optional[Callable[[str], bool]] = None,
+        on_telemetry: Optional[Callable[[JobTelemetry], None]] = None,
     ) -> ExtractionJob:
         """Run or resume an extraction job."""
         self._pause_requested = False
@@ -109,14 +118,86 @@ class ExtractionEngine:
         browser = PlaywrightService(
             headless=job.config.headless,
             storage_state_path=self.session_state_path,
+            block_non_essential_assets=True,
         )
-        image_mgr = ImageManager(dirs["photos"])
+        image_mgr = ImageManager(dirs["photos"], max_dimension=320, jpeg_quality=80)
+        photo_pipeline = PhotoPipeline(image_mgr, max_workers=3, max_queue_size=300)
+        photo_pipeline.start()
+        concurrency_ctrl = AdaptiveConcurrencyController(initial=5, minimum=2, maximum=15)
+        monitor = PerformanceMonitor(job.job_id, db_batch_size=self.db_batch_size)
+        self.last_timings = monitor.timings
+        records_parsed_total = 0
+        last_batch_status = "Idle"
+        last_cp_label = "—"
+        db_write_errors = 0
+
+        def emit_telemetry() -> None:
+            if not on_telemetry:
+                return
+            cur_rpm, avg_rpm, elapsed = monitor.compute_speeds()
+            eta_sec, eta_disp, eta_comp, eta_conf = monitor.compute_eta(
+                cur_rpm,
+                avg_rpm,
+                elapsed,
+                sample_limit=job.config.sample_limit,
+                total_saved=job.records_saved,
+            )
+            cm = concurrency_ctrl.snapshot()
+            enq = photo_pipeline.enqueued_count
+            proc = photo_pipeline.processed_count
+            photo_pct = (proc / enq * 100.0) if enq > 0 else (100.0 if job.records_saved > 0 else 0.0)
+            ward_pct = 0.0
+            if monitor.ward_total_records and monitor.ward_total_records > 0:
+                ward_pct = min(
+                    100.0,
+                    (monitor.ward_records_processed / monitor.ward_total_records) * 100.0,
+                )
+            elif job.total_pages_estimated > 0:
+                ward_pct = min(100.0, (job.current_page / job.total_pages_estimated) * 100.0)
+            on_telemetry(
+                JobTelemetry(
+                    job_id=job.job_id,
+                    records_fetched=job.records_discovered,
+                    records_parsed=records_parsed_total,
+                    records_committed=job.records_saved,
+                    duplicates_skipped=job.duplicates_detected,
+                    records_failed=job.failed_records_count,
+                    records_retrying=cm.retry_count,
+                    current_rpm=cur_rpm,
+                    avg_rpm=avg_rpm,
+                    elapsed_seconds=elapsed,
+                    eta_seconds=eta_sec,
+                    eta_display=eta_disp,
+                    eta_completion_time=eta_comp,
+                    eta_confidence=eta_conf,
+                    ward_progress_pct=round(ward_pct, 1),
+                    current_concurrency=cm.current_concurrency,
+                    min_concurrency=concurrency_ctrl.minimum,
+                    max_concurrency=concurrency_ctrl.maximum,
+                    max_concurrency_reached=cm.max_concurrency_reached,
+                    avg_detail_ms=cm.avg_item_ms,
+                    requests_ok=cm.successful_requests,
+                    requests_failed=cm.failed_requests,
+                    requests_retried=cm.retry_count,
+                    photos_discovered=enq,
+                    photos_processed=proc,
+                    photos_pending=photo_pipeline.pending_count,
+                    photos_failed=photo_pipeline.failed_count,
+                    photo_completion_pct=round(photo_pct, 1),
+                    db_batch_size=self.db_batch_size,
+                    db_last_batch_status=last_batch_status,
+                    db_write_errors=db_write_errors,
+                    last_checkpoint=last_cp_label,
+                    db_persistence_status="WAL Active",
+                )
+            )
 
         try:
             browser.start()
             client = PortalClient(browser)
 
             emit_log(f"Connecting to portal: {job.config.login_url}")
+            t0 = time.perf_counter()
             self._with_retries(
                 lambda: client.login(
                     login_url=job.config.login_url,
@@ -127,23 +208,34 @@ class ExtractionEngine:
                 max_retries=job.config.max_retries,
                 delay=3.0,
             )
+            monitor.timings.login_seconds += time.perf_counter() - t0
             emit_log("Authentication verified. Navigating to Members -> All Members.")
+            t1 = time.perf_counter()
             self._with_retries(
                 lambda: client.navigate_to_all_members(),
                 max_retries=job.config.max_retries,
                 delay=2.0,
             )
+            monitor.timings.navigation_seconds += time.perf_counter() - t1
+            monitor.mark_extraction_loop_start()
 
             filter_opts = client.inspect_filter_options()
             target_lgas = job.config.lgas or filter_opts.lgas or KATSINA_LGAS
             if filter_opts.lgas and job.config.lgas:
-                # Filter to only LGAs actually authorized/present for this account
+                # Filter to only LGAs actually authorized/present for this account (with fuzzy fallback)
                 available_lower = {x.lower(): x for x in filter_opts.lgas}
-                authorized_lgas = [
-                    available_lower[l.lower()]
-                    for l in target_lgas
-                    if l.lower() in available_lower
-                ]
+                available_keys = list(available_lower.keys())
+                authorized_lgas: list[str] = []
+                for l in target_lgas:
+                    lk = l.lower()
+                    if lk in available_lower:
+                        authorized_lgas.append(available_lower[lk])
+                    else:
+                        matches = difflib.get_close_matches(lk, available_keys, n=1, cutoff=0.8)
+                        if matches:
+                            resolved = available_lower[matches[0]]
+                            emit_log(f"Matched LGA '{l}' to live portal option '{resolved}'.")
+                            authorized_lgas.append(resolved)
                 if authorized_lgas:
                     target_lgas = authorized_lgas
 
@@ -180,6 +272,7 @@ class ExtractionEngine:
                     job.current_ward_index = ward_idx
                     job.current_ward = ward or "All Wards"
                     job.current_polling_unit = "All Polling Units (Bulk Ward Extraction)"
+                    monitor.start_new_ward(ward_idx, len(target_wards))
 
                     # Option B: Extract each Ward once (All Polling Units, All Genders, All Ages)
                     # at high page size (100), then apply demographic/PU quotas offline!
@@ -208,6 +301,7 @@ class ExtractionEngine:
                     )
                     emit_progress()
 
+                    t_flt = time.perf_counter()
                     self._with_retries(
                         lambda: client.apply_filters(
                             state=job.config.state,
@@ -221,23 +315,29 @@ class ExtractionEngine:
                         max_retries=job.config.max_retries,
                         delay=2.0,
                     )
+                    monitor.timings.filter_seconds += time.perf_counter() - t_flt
 
                     completed_pages = self.db.get_completed_pages(job.job_id, lga, cp_ward_key)
                     prev_page_ids: set[str] = set()
 
                     while True:
                         self._check_control_flags()
-                        curr_page, total_pages, _ = client.get_pagination_info()
+                        curr_page, total_pages, total_ward_recs = client.get_pagination_info()
+                        if total_ward_recs is not None:
+                            monitor.ward_total_records = total_ward_recs
                         job.current_page = curr_page
                         job.total_pages_estimated = max(job.total_pages_estimated, total_pages)
                         emit_progress()
+                        emit_telemetry()
 
                         if curr_page not in completed_pages:
+                            t_pg = time.perf_counter()
                             rows_with_links = self._with_retries(
                                 lambda: client.extract_current_page_rows(job.config.portal_url),
                                 max_retries=job.config.max_retries,
                                 delay=job.config.page_delay_seconds,
                             )
+                            monitor.timings.pagination_seconds += time.perf_counter() - t_pg
 
                             current_ids = {r.member_id for r, _ in rows_with_links}
                             if current_ids and current_ids == prev_page_ids:
@@ -270,18 +370,23 @@ class ExtractionEngine:
                                     (rec, href) for rec, href in rows_with_links if href
                                 ]
                                 if detail_items:
+                                    t_det = time.perf_counter()
                                     batch_results = client.extract_member_details_batch(
                                         items=detail_items,
                                         selected_fields=job.config.selected_fields,
                                         capture_photo=job.config.capture_photos,
                                         image_manager=image_mgr,
                                         job_root_dir=dirs["root"],
-                                        batch_size=5,
+                                        batch_size=concurrency_ctrl.current,
+                                        photo_pipeline=photo_pipeline,
+                                        concurrency_controller=concurrency_ctrl,
                                     )
+                                    monitor.timings.detail_fetch_seconds += time.perf_counter() - t_det
                                     for rec, err in batch_results:
                                         if err:
                                             detail_errors[rec.member_id] = err
 
+                            validated_batch: list[MemberRecord] = []
                             for base_record, detail_href in rows_with_links:
                                 self._check_control_flags()
                                 try:
@@ -294,21 +399,16 @@ class ExtractionEngine:
                                     if not is_valid:
                                         raise ValueError(val_err or "Validation failed")
 
-                                    inserted = self.db.upsert_member(job.job_id, base_record)
-                                    if inserted:
-                                        saved_cnt += 1
-                                        job.records_saved += 1
-                                    else:
-                                        dup_cnt += 1
-                                        job.duplicates_detected += 1
-
-                                    if sample_limit and job.records_saved >= sample_limit:
-                                        break
+                                    validated_batch.append(base_record)
+                                    records_parsed_total += 1
                                 except (JobPausedError, JobCancelledError, SessionExpiredError, VerificationRequiredError):
                                     raise
                                 except Exception as exc:
                                     err_cnt += 1
                                     job.failed_records_count += 1
+                                    stage_cat = classify_error(
+                                        "DETAIL" if detail_href else "LISTING", str(exc)
+                                    )
                                     self.db.record_failure(
                                         FailedRecord(
                                             job_id=job.job_id,
@@ -316,11 +416,28 @@ class ExtractionEngine:
                                             lga=lga,
                                             ward=ward,
                                             page_number=curr_page,
-                                            stage="DETAIL" if detail_href else "LISTING",
+                                            stage=stage_cat,
                                             error_message=str(exc),
                                         )
                                     )
-                                    emit_log(f"Error on member {base_record.member_id}: {exc}")
+                                    emit_log(f"Error [{stage_cat}] on member {base_record.member_id}: {exc}")
+
+                            # Persist validated records in controlled atomic SQLite batches
+                            t_db = time.perf_counter()
+                            for b_start in range(0, len(validated_batch), self.db_batch_size):
+                                b_chunk = validated_batch[b_start : b_start + self.db_batch_size]
+                                try:
+                                    ins_cnt, dup_chunk_cnt = self.db.upsert_members_batch(job.job_id, b_chunk)
+                                    saved_cnt += ins_cnt
+                                    dup_cnt += dup_chunk_cnt
+                                    job.records_saved += ins_cnt
+                                    job.duplicates_detected += dup_chunk_cnt
+                                    last_batch_status = f"Committed {len(b_chunk)} rows ({ins_cnt} new, {dup_chunk_cnt} dup)"
+                                except Exception as db_exc:
+                                    db_write_errors += 1
+                                    last_batch_status = f"Batch error: {db_exc}"
+                                    raise
+                            monitor.timings.db_write_seconds += time.perf_counter() - t_db
 
                             self.db.save_page_checkpoint(
                                 PageCheckpoint(
@@ -334,8 +451,11 @@ class ExtractionEngine:
                                     errors_count=err_cnt,
                                 )
                             )
+                            last_cp_label = f"{cp_ward_key} p.{curr_page}"
                             job.pages_completed += 1
+                            monitor.record_page_processed(found_cnt)
                             emit_progress()
+                            emit_telemetry()
 
                         if sample_limit and job.records_saved >= sample_limit:
                             emit_log(f"Sample limit of {sample_limit} records reached.")
@@ -343,7 +463,10 @@ class ExtractionEngine:
 
                         if job.config.page_delay_seconds > 0:
                             time.sleep(job.config.page_delay_seconds)
-                        if not client.go_next_page():
+                        t_next = time.perf_counter()
+                        has_next = client.go_next_page()
+                        monitor.timings.pagination_seconds += time.perf_counter() - t_next
+                        if not has_next:
                             break
 
                     self.db.mark_scope_completed(job.job_id, lga, cp_ward_key)
@@ -362,15 +485,49 @@ class ExtractionEngine:
             )
             emit_progress()
 
-            # Generate configured reports
-            report_paths = self.generate_reports_for_job(job)
+            # Drain all queued background photo tasks before generating Word/Excel reports
+            t_ph = time.perf_counter()
+            photo_pipeline.shutdown(wait=True)
+            monitor.timings.photo_drain_seconds += time.perf_counter() - t_ph
+            emit_telemetry()
+            for failed_mid, failed_reason in photo_pipeline.pop_failed_tasks():
+                self.db.record_failure(
+                    FailedRecord(
+                        job_id=job.job_id,
+                        member_id=failed_mid,
+                        lga=job.current_lga,
+                        ward=job.current_ward,
+                        page_number=job.current_page,
+                        stage="PHOTO",
+                        error_message=failed_reason,
+                    )
+                )
+            cm = concurrency_ctrl.snapshot()
+            emit_log(
+                f"Photo pipeline finished: {photo_pipeline.processed_count} processed, "
+                f"{photo_pipeline.failed_count} failed | "
+                f"Concurrency: final={cm.current_concurrency}, max={cm.max_concurrency_reached}, "
+                f"avg_detail_ms={cm.avg_item_ms}"
+            )
+
+            # Generate configured reports (or skip if DB-only mode)
+            if job.config.output_formats:
+                report_paths = self.generate_reports_for_job(job)
+                report_locations_str = "; ".join(report_paths)
+            else:
+                emit_log(
+                    "Extraction saved to database only (no auto-generated reports). "
+                    "Use Download Records to export Excel/Word anytime."
+                )
+                report_locations_str = "Database only"
+
             self.db.add_audit_entry(
                 actor=job.config.initiated_by,
                 action="COMPLETE_EXTRACTION_JOB",
                 job_id=job.job_id,
                 scope_summary=f"{job.records_saved} saved, {job.failed_records_count} failed",
                 status=job.status.value,
-                report_locations="; ".join(report_paths),
+                report_locations=report_locations_str,
             )
             emit_log(f"Job {job.job_id} finished with status {job.status.value}.")
             return job
@@ -405,7 +562,7 @@ class ExtractionEngine:
             emit_progress()
             emit_log(f"Job {job.job_id} interrupted/failed: {exc}")
             # Save partial reports for records already extracted so nothing is lost
-            if job.records_saved > 0:
+            if job.records_saved > 0 and job.config.output_formats:
                 try:
                     self.generate_reports_for_job(job)
                     emit_log(f"Partial reports saved for {job.records_saved} extracted records. You can Resume this job anytime.")
@@ -413,6 +570,7 @@ class ExtractionEngine:
                     emit_log(f"Could not save partial reports: {rep_exc}")
             return job
         finally:
+            photo_pipeline.shutdown(wait=True)
             browser.stop()
             root_logger.removeHandler(job_log_handler)
             job_log_handler.close()
@@ -421,17 +579,65 @@ class ExtractionEngine:
         self,
         job: ExtractionJob,
         formats: Optional[list[OutputFormat]] = None,
+        ignore_quotas: bool = False,
+        quota_config_override: Optional[ExtractionConfig] = None,
+        export_mode_meta: Optional[dict[str, Any]] = None,
+        on_progress: Optional[Callable[[int, str], None]] = None,
     ) -> list[str]:
         """Generate JSON, Excel, and/or Word outputs from stored DB records without revisiting portal."""
-        target_formats = formats or job.config.output_formats
+        target_formats = formats if formats is not None else job.config.output_formats
+        if not target_formats:
+            if on_progress:
+                on_progress(100, "No report formats selected")
+            return []
+
+        weights: list[tuple[str, int]] = []
+        if OutputFormat.JSON in target_formats:
+            weights.append(("JSON", 5))
+        if OutputFormat.EXCEL in target_formats:
+            weights.append(("EXCEL", 10))
+        if OutputFormat.WORD in target_formats:
+            weights.append(("WORD", 40))
+            weights.append(("BY_LGA", 45))
+        total_weight = sum(w for _, w in weights) or 1
+        spans: dict[str, tuple[float, float]] = {}
+        cursor = 0.0
+        for name, w in weights:
+            width = (w / total_weight) * 100.0
+            spans[name] = (cursor, cursor + width)
+            cursor += width
+
+        def _stage_cb(stage: str) -> Callable[[int, str], None]:
+            start_pct, end_pct = spans.get(stage, (0.0, 100.0))
+
+            def _emit(pct: int, msg: str) -> None:
+                if on_progress:
+                    clamped = max(0, min(100, pct))
+                    mapped = int(start_pct + (clamped / 100.0) * (end_pct - start_pct))
+                    on_progress(min(99, mapped), msg)
+
+            return _emit
+
+        if on_progress:
+            on_progress(0, "Loading member records from database...")
+
         dirs = ensure_job_directory_structure(self.exports_root, job.job_id)
         all_members = self.db.get_members(job_id=job.job_id, limit=1_500_000)
-        # Apply offline demographic & per-PU quotas for Excel/Word/By_LGA reports
-        # while keeping the full raw dataset in SQLite and JSON/
-        filtered_members = apply_offline_quotas(all_members, job.config)
+
+        # Apply offline demographic & per-PU quotas unless explicitly generating an unfiltered export
+        if ignore_quotas:
+            filtered_members = list(all_members)
+        elif quota_config_override is not None:
+            filtered_members = apply_offline_quotas(all_members, quota_config_override)
+        else:
+            filtered_members = apply_offline_quotas(all_members, job.config)
+
         created_paths: list[str] = []
 
         if OutputFormat.JSON in target_formats:
+            cb = _stage_cb("JSON")
+            cb(10, "Writing JSON exports...")
+            self.db.delete_generated_reports(job.job_id, ["JSON"])
             json_files = JsonExporter().export(job, all_members, dirs["json"])
             for rtype, path in json_files.items():
                 self.db.record_generated_report(
@@ -442,9 +648,20 @@ class ExtractionEngine:
                     record_count=len(all_members),
                 )
                 created_paths.append(str(path))
+            cb(100, "JSON exports complete")
 
         if OutputFormat.EXCEL in target_formats:
-            excel_files = ExcelReporter().generate(job, filtered_members, dirs["excel"])
+            cb = _stage_cb("EXCEL")
+            for stale_xlsx in dirs["excel"].glob("*.xlsx"):
+                if stale_xlsx.is_file():
+                    stale_xlsx.unlink()
+            self.db.delete_generated_reports(job.job_id, ["EXCEL"])
+            excel_files = ExcelReporter().generate(
+                job,
+                filtered_members,
+                dirs["excel"],
+                on_progress=cb,
+            )
             for path in excel_files:
                 self.db.record_generated_report(
                     job_id=job.job_id,
@@ -455,8 +672,21 @@ class ExtractionEngine:
                 )
                 created_paths.append(str(path))
 
+        word_reporter: Optional[WordReporter] = None
         if OutputFormat.WORD in target_formats:
-            word_docs = WordReporter().generate(job, filtered_members, dirs["word"], dirs["root"])
+            cb_word = _stage_cb("WORD")
+            for stale_doc in dirs["word"].glob("*.docx"):
+                if stale_doc.is_file():
+                    stale_doc.unlink()
+            self.db.delete_generated_reports(job.job_id, ["WORD"])
+            word_reporter = WordReporter()
+            word_docs = word_reporter.generate(
+                job,
+                filtered_members,
+                dirs["word"],
+                dirs["root"],
+                on_progress=cb_word,
+            )
             for doc_info in word_docs:
                 self.db.record_generated_report(
                     job_id=job.job_id,
@@ -467,12 +697,42 @@ class ExtractionEngine:
                 )
                 created_paths.append(doc_info["path"])
 
-        # Also generate LGA -> Ward -> Polling Unit folder hierarchy from quota-filtered members
+        # Also generate LGA -> Ward -> Polling Unit folder hierarchy from selected members
+        cb_lga = _stage_cb("BY_LGA") if OutputFormat.WORD in target_formats else None
         hierarchical_paths = export_hierarchical_folders(
-            job, filtered_members, dirs["root"], target_formats
+            job,
+            filtered_members,
+            dirs["root"],
+            target_formats,
+            word_reporter=word_reporter,
+            on_progress=cb_lga,
         )
         created_paths.extend(str(p) for p in hierarchical_paths)
 
+        if OutputFormat.EXCEL in target_formats or OutputFormat.WORD in target_formats:
+            default_mode = "ALL" if ignore_quotas else "JOB_QUOTA"
+            default_sig = (
+                "ALL"
+                if ignore_quotas
+                else (
+                    f"OVERRIDE:{quota_config_override.demographic_quotas}|"
+                    f"{quota_config_override.members_per_polling_unit}"
+                    if quota_config_override is not None
+                    else f"JOB:{job.config.demographic_quotas}|{job.config.members_per_polling_unit}"
+                )
+            )
+            meta_payload: dict[str, Any] = {
+                "mode": (export_mode_meta or {}).get("mode", default_mode),
+                "signature": (export_mode_meta or {}).get("signature", default_sig),
+                "record_count": len(filtered_members),
+                "total_saved": len(all_members),
+                "formats": [f.value for f in target_formats],
+                "generated_at": utc_now_iso(),
+            }
+            write_export_metadata(dirs["root"], meta_payload)
+
+        if on_progress:
+            on_progress(100, "Reports generated")
         return created_paths
 
     @staticmethod

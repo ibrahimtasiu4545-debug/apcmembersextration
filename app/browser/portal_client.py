@@ -20,9 +20,11 @@ from app.core.exceptions import (
     SessionExpiredError,
     VerificationRequiredError,
 )
+from app.extraction.concurrency import AdaptiveConcurrencyController
 from app.models.member import MemberRecord
 from app.models.portal import FilterOptions, PortalStatus
 from app.storage.image_manager import ImageManager
+from app.storage.photo_pipeline import PhotoPipeline
 
 logger = logging.getLogger("apc_system.portal_client")
 
@@ -389,11 +391,16 @@ class PortalClient:
         if not self._select_option_by_label_ci(lga_sel, lga):
             raise NavigationError(f"LGA '{lga}' is not available in the portal filter for this account.")
 
-        # Wait for dependent Ward dropdown to populate
-        time.sleep(1.2)
+        # Wait up to 6s for dependent Ward dropdown to populate
         ward_sel = self._first_visible(self.sel.ward_select, timeout_ms=3000)
         if not ward_sel:
             return []
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            opts = self._read_select_options(ward_sel)
+            if opts:
+                return opts
+            time.sleep(0.3)
         return self._read_select_options(ward_sel)
 
     def get_polling_units_for_ward(self, state: str, lga: str, ward: str) -> list[str]:
@@ -787,6 +794,8 @@ class PortalClient:
         image_manager: Optional[ImageManager],
         job_root_dir: Optional[Path],
         batch_size: int = 5,
+        photo_pipeline: Optional[PhotoPipeline] = None,
+        concurrency_controller: Optional[AdaptiveConcurrencyController] = None,
     ) -> list[tuple[MemberRecord, Optional[str]]]:
         """Fetch and parse multiple member detail pages concurrently using in-browser fetch().
 
@@ -820,9 +829,19 @@ class PortalClient:
         }
 
         results: list[tuple[MemberRecord, Optional[str]]] = []
-        for start in range(0, len(items), batch_size):
-            chunk = items[start : start + batch_size]
+        idx = 0
+        while idx < len(items):
+            cur_batch_size = (
+                concurrency_controller.current if concurrency_controller else batch_size
+            )
+            chunk = items[idx : idx + cur_batch_size]
+            idx += len(chunk)
             urls = [url for _, url in chunk]
+            t_start = time.perf_counter()
+            batch_success = 0
+            batch_fail = 0
+            batch_timeout = 0
+            batch_retries = 0
             try:
                 fetched: list[dict] = self.page.evaluate(
                     """async (urls) => {
@@ -839,32 +858,43 @@ class PortalClient:
                     urls,
                 )
             except Exception:
-                # Fallback to sequential extract_member_detail
                 for rec, url in chunk:
                     try:
                         self.extract_member_detail(
                             url, rec, selected_fields, capture_photo, image_manager, job_root_dir
                         )
                         results.append((rec, None))
+                        batch_success += 1
                     except Exception as exc:
                         results.append((rec, str(exc)))
+                        batch_fail += 1
+                if concurrency_controller:
+                    concurrency_controller.record_batch(
+                        len(chunk), (time.perf_counter() - t_start) * 1000, batch_success, batch_fail
+                    )
                 continue
 
             for (rec, url), resp in zip(chunk, fetched):
                 if not resp.get("ok") or "/login" in (resp.get("url") or "").lower():
-                    # Fallback for this item
+                    batch_retries += 1
+                    if resp.get("status") == 0:
+                        batch_timeout += 1
                     try:
+                        time.sleep(0.3)
                         self.extract_member_detail(
                             url, rec, selected_fields, capture_photo, image_manager, job_root_dir
                         )
                         results.append((rec, None))
+                        batch_success += 1
                     except Exception as exc:
                         results.append((rec, str(exc)))
+                        batch_fail += 1
                     continue
 
                 try:
                     kv_map, img_src = self._parse_detail_html_fast(resp["text"])
                     if not kv_map:
+                        batch_retries += 1
                         self.extract_member_detail(
                             url, rec, selected_fields, capture_photo, image_manager, job_root_dir
                         )
@@ -875,11 +905,29 @@ class PortalClient:
                                 if val:
                                     setattr(rec, field_name, val)
                         if capture_photo and image_manager and job_root_dir and img_src:
-                            self._save_photo_from_src(img_src, rec, image_manager, job_root_dir)
+                            self._save_photo_from_src(
+                                img_src,
+                                rec,
+                                image_manager,
+                                job_root_dir,
+                                photo_pipeline=photo_pipeline,
+                            )
                         rec.detail_extracted = True
                     results.append((rec, None))
+                    batch_success += 1
                 except Exception as exc:
                     results.append((rec, str(exc)))
+                    batch_fail += 1
+
+            if concurrency_controller:
+                concurrency_controller.record_batch(
+                    batch_size=len(chunk),
+                    elapsed_ms=(time.perf_counter() - t_start) * 1000,
+                    successes=batch_success,
+                    failures=batch_fail,
+                    timeouts=batch_timeout,
+                    retries=batch_retries,
+                )
 
         return results
 
@@ -914,6 +962,7 @@ class PortalClient:
         record: MemberRecord,
         image_manager: ImageManager,
         job_root_dir: Path,
+        photo_pipeline: Optional[PhotoPipeline] = None,
     ) -> None:
         existing = image_manager.get_existing_photo(record.member_id)
         if existing is not None:
@@ -926,11 +975,17 @@ class PortalClient:
 
                 b64_data = src.split(";base64,", 1)[1]
                 img_bytes = base64.b64decode(b64_data)
-                fname, rel = image_manager.save_photo_bytes(
-                    record.member_id, img_bytes, job_root_dir
-                )
-                record.photo_filename = fname
-                record.photo_relative_path = rel
+                if photo_pipeline is not None:
+                    fname, rel = photo_pipeline.enqueue(
+                        record.member_id, img_bytes, job_root_dir
+                    )
+                else:
+                    fname, rel = image_manager.save_photo_bytes(
+                        record.member_id, img_bytes, job_root_dir
+                    )
+                if fname:
+                    record.photo_filename = fname
+                    record.photo_relative_path = rel
 
     @staticmethod
     def _scrape_detail_kv_map(detail_page: Page) -> dict[str, str]:

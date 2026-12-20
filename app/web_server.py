@@ -10,10 +10,9 @@ Reads live from SQLite (WAL mode) without interfering with active desktop extrac
 from __future__ import annotations
 
 import html
-import io
 import socket
+import tempfile
 import urllib.parse
-import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -21,6 +20,11 @@ from typing import Optional
 from app.config.constants import KATSINA_LGAS
 from app.config.settings import AppSettings
 from app.storage.database import DatabaseManager
+from app.storage.json_store import (
+    DEFAULT_ZIP_INCLUDE_FOLDERS,
+    create_job_bundle_zip,
+    get_job_lga_prefix,
+)
 
 
 def get_lan_ip() -> str:
@@ -233,7 +237,7 @@ class WebViewerHandler(BaseHTTPRequestHandler):
                         )
 
         zip_btn = (
-            f'<a class="btn" href="/download-zip?job_id={urllib.parse.quote(job_id)}">Download Complete Job (.zip)</a>'
+            f'<a class="btn" href="/download-zip?job_id={urllib.parse.quote(job_id)}">Download Reports Bundle (.zip — Excel, Word, By_LGA)</a>'
             if job_id
             else ""
         )
@@ -272,6 +276,7 @@ class WebViewerHandler(BaseHTTPRequestHandler):
 
     def _handle_download_zip(self, qs: dict[str, list[str]]) -> None:
         job_id = (qs.get("job_id", [""])[0] or "").strip()
+        include_all = (qs.get("include_all", [""])[0] or "").strip() == "1"
         job = self.db.get_job(job_id) if job_id else None
         if not job or not job.job_output_dir:
             self.send_error(404, "Job folder not found")
@@ -280,18 +285,28 @@ class WebViewerHandler(BaseHTTPRequestHandler):
         if not src_dir.exists():
             self.send_error(404, "Job folder missing")
             return
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for fp in src_dir.rglob("*"):
-                if fp.is_file():
-                    zf.write(fp, fp.relative_to(src_dir))
-        data = buf.getvalue()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/zip")
-        self.send_header("Content-Disposition", f'attachment; filename="{job_id}_Reports.zip"')
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        folders = (
+            ("Excel", "Word", "By_LGA", "JSON", "Photos", "Logs")
+            if include_all
+            else DEFAULT_ZIP_INCLUDE_FOLDERS
+        )
+        lga_prefix = get_job_lga_prefix(job)
+        zip_name = f"{job_id}_{lga_prefix}_Reports.zip"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_zip = Path(tmp_dir) / zip_name
+            create_job_bundle_zip(src_dir, tmp_zip, include_folders=folders)
+            file_size = tmp_zip.stat().st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
+            self.send_header("Content-Length", str(file_size))
+            self.end_headers()
+            with open(tmp_zip, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
 
 
 def run_web_server(host: str = "0.0.0.0", port: int = 8080) -> None:

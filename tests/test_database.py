@@ -83,3 +83,88 @@ def test_next_job_sequence_number_after_deletion(tmp_path: Path) -> None:
     db.create_job(ExtractionJob(job_id="Extraction_Job_002", config=cfg))
     db.delete_job("Extraction_Job_001")
     assert db.next_job_sequence_number() == 3
+
+
+def test_upsert_members_batch_preserves_existing_fields(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "batch.db")
+    cfg = ExtractionConfig(
+        job_name="Batch Test",
+        portal_url="https://apcregistration.com",
+        login_url="https://apcregistration.com/admin/login",
+    )
+    db.create_job(ExtractionJob(job_id="JOB-B1", config=cfg))
+
+    batch1 = [
+        MemberRecord(
+            member_id=f"APC-{i:04d}",
+            full_name=f"Member {i}",
+            phone="08030000000",
+            lga="CHARANCHI",
+            ward="KODA",
+            polling_unit="PU1",
+            extraction_job_id="JOB-B1",
+            detail_extracted=True,
+        )
+        for i in range(100)
+    ]
+    ins1, dup1 = db.upsert_members_batch("JOB-B1", batch1)
+    assert ins1 == 100
+    assert dup1 == 0
+
+    # Re-insert with empty phone/polling_unit: existing valid fields must NOT be overwritten
+    batch2 = [
+        MemberRecord(
+            member_id="APC-0000",
+            full_name="",
+            phone=None,
+            lga="CHARANCHI",
+            ward="KODA",
+            polling_unit="",
+            extraction_job_id="JOB-B1",
+        ),
+        MemberRecord(
+            member_id="APC-0100",
+            full_name="Member 100",
+            phone="08039999999",
+            lga="CHARANCHI",
+            ward="KODA",
+            polling_unit="PU2",
+            extraction_job_id="JOB-B1",
+        ),
+    ]
+    ins2, dup2 = db.upsert_members_batch("JOB-B1", batch2)
+    assert ins2 == 1
+    assert dup2 == 1
+
+    m0 = db.get_members(job_id="JOB-B1", search="APC-0000")[0]
+    assert m0.full_name == "Member 0"
+    assert m0.phone == "08030000000"
+    assert m0.polling_unit == "PU1"
+
+    ok, msg = db.verify_integrity()
+    assert ok is True and msg == "ok"
+
+
+def test_lga_coverage_summary_34_lgas(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "cov.db")
+    cfg = ExtractionConfig(
+        job_name="Cov Test",
+        portal_url="https://apcregistration.com",
+        login_url="https://apcregistration.com/admin/login",
+        lgas=["BAKORI"],
+    )
+    db.create_job(ExtractionJob(job_id="JOB-C1", config=cfg, status=JobStatus.COMPLETED))
+    db.upsert_members_batch(
+        "JOB-C1",
+        [
+            MemberRecord(member_id="M1", lga="BAKORI", ward="BAKORI A", polling_unit="PU1"),
+            MemberRecord(member_id="M2", lga="CHARANCHI", ward="KODA", polling_unit="PU2"),
+        ],
+    )
+    summary = db.get_lga_coverage_summary()
+    assert len(summary) == 34
+    by_lga = {x["lga"]: x for x in summary}
+    assert by_lga["BAKORI"]["status"] == "COMPLETED"
+    assert by_lga["BAKORI"]["unique_members"] == 1
+    assert by_lga["CHARANCHI"]["status"] == "PARTIAL / IN_PROGRESS"
+    assert by_lga["ZANGO"]["status"] == "PENDING"

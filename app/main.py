@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 
 from PySide6.QtWidgets import QApplication
@@ -15,15 +16,24 @@ from app.ui.theme import APP_STYLESHEET
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--start-preset", dest="start_preset", default=None)
+    args, qt_args = parser.parse_known_args(sys.argv[1:])
+
     setup_logging()
     settings = AppSettings.load()
     db = DatabaseManager(settings.database_path)
     cred_mgr = CredentialManager()
 
-    app = QApplication(sys.argv)
+    app = QApplication([sys.argv[0], *qt_args])
     app.setStyleSheet(APP_STYLESHEET)
 
-    window = MainWindow(db=db, settings=settings, cred_mgr=cred_mgr)
+    window = MainWindow(
+        db=db,
+        settings=settings,
+        cred_mgr=cred_mgr,
+        auto_start_preset=args.start_preset,
+    )
     window.show()
     return app.exec()
 

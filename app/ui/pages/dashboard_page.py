@@ -88,7 +88,9 @@ class DashboardPage(QWidget):
             grid.addWidget(card, idx // 4, idx % 4)
         root.addLayout(grid)
 
-        # Recent Extraction Jobs Card
+        # Split bottom: Recent Extraction Jobs + 34-LGA Coverage Matrix
+        bottom_split = QHBoxLayout()
+
         recent_card = QFrame()
         recent_card.setProperty("class", "card")
         recent_layout = QVBoxLayout(recent_card)
@@ -115,8 +117,31 @@ class DashboardPage(QWidget):
         self.jobs_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.jobs_table.verticalHeader().setVisible(False)
         recent_layout.addWidget(self.jobs_table, 1)
+        bottom_split.addWidget(recent_card, 1)
 
-        root.addWidget(recent_card, 1)
+        # 34-LGA Coverage Card
+        cov_card = QFrame()
+        cov_card.setProperty("class", "card")
+        cov_layout = QVBoxLayout(cov_card)
+        cov_layout.setContentsMargins(16, 16, 16, 16)
+        cov_layout.setSpacing(10)
+
+        self.lbl_cov_summary = QLabel("34-LGA Coverage: 0 Completed | 0 Partial | 34 Pending")
+        self.lbl_cov_summary.setProperty("class", "section-title")
+        cov_layout.addWidget(self.lbl_cov_summary)
+
+        self.cov_table = QTableWidget(0, 6)
+        self.cov_table.setHorizontalHeaderLabels(
+            ["LGA", "Status", "Wards", "Polling Units", "Members", "Errors"]
+        )
+        self.cov_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.cov_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.cov_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.cov_table.verticalHeader().setVisible(False)
+        cov_layout.addWidget(self.cov_table, 1)
+        bottom_split.addWidget(cov_card, 1)
+
+        root.addLayout(bottom_split, 1)
         self.refresh()
 
     def refresh(self) -> None:
@@ -145,3 +170,23 @@ class DashboardPage(QWidget):
                 item = QTableWidgetItem(val)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
                 self.jobs_table.setItem(r, c, item)
+
+        coverage = self.db.get_lga_coverage_summary()
+        comp_cnt = sum(1 for x in coverage if x["status"] == "COMPLETED")
+        part_cnt = sum(1 for x in coverage if x["status"] == "PARTIAL / IN_PROGRESS")
+        pend_cnt = sum(1 for x in coverage if x["status"] == "PENDING")
+        self.lbl_cov_summary.setText(
+            f"34-LGA Coverage: {comp_cnt} Completed | {part_cnt} Partial | {pend_cnt} Pending"
+        )
+        self.cov_table.setRowCount(len(coverage))
+        for r, item in enumerate(coverage):
+            vals = [
+                item["lga"],
+                item["status"],
+                str(item["wards"]),
+                str(item["polling_units"]),
+                f"{item['unique_members']:,}",
+                str(item["unresolved_errors"]),
+            ]
+            for c, val in enumerate(vals):
+                self.cov_table.setItem(r, c, QTableWidgetItem(val))

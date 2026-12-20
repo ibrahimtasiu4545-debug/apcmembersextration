@@ -29,6 +29,8 @@ class DatabaseManager:
             conn = sqlite3.connect(str(self.db_path), timeout=30.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=30000;")
             conn.execute("PRAGMA foreign_keys=ON;")
             try:
                 yield conn
@@ -425,6 +427,147 @@ class DatabaseManager:
             )
         return is_new
 
+    def upsert_members_batch(
+        self,
+        job_id: str,
+        records: list[MemberRecord],
+    ) -> tuple[int, int]:
+        """Persist a batch of MemberRecords in a single atomic SQLite transaction.
+
+        Preserves existing non-empty fields on conflict (never overwrites valid data
+        with NULL or empty strings). Returns (newly_inserted_count, duplicate_count).
+        """
+        if not records:
+            return 0, 0
+
+        # Deduplicate within the incoming batch while counting in-batch duplicates
+        unique_map: dict[str, MemberRecord] = {}
+        in_batch_dups = 0
+        for rec in records:
+            if rec.member_id in unique_map:
+                in_batch_dups += 1
+            unique_map[rec.member_id] = rec
+
+        unique_records = list(unique_map.values())
+        member_ids = [r.member_id for r in unique_records]
+
+        with self._connect() as conn:
+            existing_ids: set[str] = set()
+            for start in range(0, len(member_ids), 500):
+                chunk_ids = member_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk_ids)
+                rows = conn.execute(
+                    f"SELECT member_id FROM members WHERE job_id = ? AND member_id IN ({placeholders})",
+                    [job_id, *chunk_ids],
+                ).fetchall()
+                existing_ids.update(str(r["member_id"]) for r in rows)
+
+            params = [
+                (
+                    job_id,
+                    r.member_id,
+                    r.first_name,
+                    r.middle_name,
+                    r.last_name,
+                    r.full_name,
+                    r.title,
+                    r.gender,
+                    r.date_of_birth,
+                    r.marital_status,
+                    r.phone,
+                    r.alternate_phone,
+                    r.email,
+                    r.address,
+                    r.occupation,
+                    r.religion,
+                    r.tribe,
+                    r.state,
+                    r.lga,
+                    r.ward,
+                    r.polling_unit,
+                    r.inec_id,
+                    r.registration_date,
+                    r.payment_status,
+                    r.bank,
+                    r.account_name,
+                    r.account_number,
+                    r.photo_filename,
+                    r.photo_relative_path,
+                    r.extracted_at,
+                    r.source_portal,
+                    1 if r.detail_extracted else 0,
+                )
+                for r in unique_records
+            ]
+
+            conn.executemany(
+                """
+                INSERT INTO members (
+                    job_id, member_id, first_name, middle_name, last_name, full_name,
+                    title, gender, date_of_birth, marital_status, phone, alternate_phone,
+                    email, address, occupation, religion, tribe, state, lga, ward,
+                    polling_unit, inec_id, registration_date, payment_status,
+                    bank, account_name, account_number,
+                    photo_filename, photo_relative_path, extracted_at, source_portal, detail_extracted
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, member_id) DO UPDATE SET
+                    first_name = COALESCE(NULLIF(excluded.first_name, ''), members.first_name),
+                    middle_name = COALESCE(NULLIF(excluded.middle_name, ''), members.middle_name),
+                    last_name = COALESCE(NULLIF(excluded.last_name, ''), members.last_name),
+                    full_name = COALESCE(NULLIF(excluded.full_name, ''), members.full_name),
+                    title = COALESCE(NULLIF(excluded.title, ''), members.title),
+                    gender = COALESCE(NULLIF(excluded.gender, ''), members.gender),
+                    date_of_birth = COALESCE(NULLIF(excluded.date_of_birth, ''), members.date_of_birth),
+                    marital_status = COALESCE(NULLIF(excluded.marital_status, ''), members.marital_status),
+                    phone = COALESCE(NULLIF(excluded.phone, ''), members.phone),
+                    alternate_phone = COALESCE(NULLIF(excluded.alternate_phone, ''), members.alternate_phone),
+                    email = COALESCE(NULLIF(excluded.email, ''), members.email),
+                    address = COALESCE(NULLIF(excluded.address, ''), members.address),
+                    occupation = COALESCE(NULLIF(excluded.occupation, ''), members.occupation),
+                    religion = COALESCE(NULLIF(excluded.religion, ''), members.religion),
+                    tribe = COALESCE(NULLIF(excluded.tribe, ''), members.tribe),
+                    state = COALESCE(NULLIF(excluded.state, ''), members.state),
+                    lga = COALESCE(NULLIF(excluded.lga, ''), members.lga),
+                    ward = COALESCE(NULLIF(excluded.ward, ''), members.ward),
+                    polling_unit = COALESCE(NULLIF(excluded.polling_unit, ''), members.polling_unit),
+                    inec_id = COALESCE(NULLIF(excluded.inec_id, ''), members.inec_id),
+                    registration_date = COALESCE(NULLIF(excluded.registration_date, ''), members.registration_date),
+                    payment_status = COALESCE(NULLIF(excluded.payment_status, ''), members.payment_status),
+                    bank = COALESCE(NULLIF(excluded.bank, ''), members.bank),
+                    account_name = COALESCE(NULLIF(excluded.account_name, ''), members.account_name),
+                    account_number = COALESCE(NULLIF(excluded.account_number, ''), members.account_number),
+                    photo_filename = COALESCE(NULLIF(excluded.photo_filename, ''), members.photo_filename),
+                    photo_relative_path = COALESCE(NULLIF(excluded.photo_relative_path, ''), members.photo_relative_path),
+                    extracted_at = excluded.extracted_at,
+                    source_portal = COALESCE(NULLIF(excluded.source_portal, ''), members.source_portal),
+                    detail_extracted = MAX(members.detail_extracted, excluded.detail_extracted)
+                """,
+                params,
+            )
+
+        db_dups = len(existing_ids)
+        inserted = len(unique_records) - db_dups
+        return inserted, db_dups + in_batch_dups
+
+    def verify_integrity(self) -> tuple[bool, str]:
+        """Run SQLite quick_check to verify database integrity."""
+        with self._connect() as conn:
+            res = conn.execute("PRAGMA quick_check").fetchone()[0]
+            return res == "ok", str(res)
+
+    def create_backup(self, backup_path: Path) -> Path:
+        """Create a consistent online SQLite backup using sqlite3.Connection.backup()."""
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            src = sqlite3.connect(str(self.db_path), timeout=30.0)
+            dst = sqlite3.connect(str(backup_path))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+        return backup_path
+
     def get_members(
         self,
         job_id: Optional[str] = None,
@@ -641,6 +784,22 @@ class DatabaseManager:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def delete_generated_reports(
+        self,
+        job_id: str,
+        report_type_prefixes: Optional[list[str]] = None,
+    ) -> None:
+        with self._connect() as conn:
+            if not report_type_prefixes:
+                conn.execute("DELETE FROM generated_reports WHERE job_id = ?", (job_id,))
+            else:
+                clauses = " OR ".join("report_type LIKE ?" for _ in report_type_prefixes)
+                params = [job_id, *(f"{p}%" for p in report_type_prefixes)]
+                conn.execute(
+                    f"DELETE FROM generated_reports WHERE job_id = ? AND ({clauses})",
+                    params,
+                )
+
     def add_audit_entry(
         self,
         actor: str,
@@ -719,3 +878,66 @@ class DatabaseManager:
                 "pending_jobs": int(pending_jobs or 0),
                 "available_reports": int(available_reports or 0),
             }
+
+    def get_lga_coverage_summary(self) -> list[dict[str, Any]]:
+        """Reconcile extraction coverage across all 34 authorized Katsina LGAs."""
+        from app.config.constants import KATSINA_LGAS
+
+        with self._connect() as conn:
+            member_rows = conn.execute(
+                """
+                SELECT UPPER(TRIM(lga)) AS lga_key,
+                       COUNT(DISTINCT member_id) AS unique_members,
+                       COUNT(DISTINCT CASE WHEN ward IS NOT NULL AND ward != '' THEN ward END) AS wards_count,
+                       COUNT(DISTINCT CASE WHEN polling_unit IS NOT NULL AND polling_unit != '' THEN polling_unit END) AS pu_count
+                FROM members
+                WHERE lga IS NOT NULL AND lga != ''
+                GROUP BY UPPER(TRIM(lga))
+                """
+            ).fetchall()
+            member_map = {r["lga_key"]: dict(r) for r in member_rows}
+
+            fail_rows = conn.execute(
+                """
+                SELECT UPPER(TRIM(lga)) AS lga_key, COUNT(*) AS fail_cnt
+                FROM failed_records
+                WHERE resolved = 0 AND lga IS NOT NULL AND lga != ''
+                GROUP BY UPPER(TRIM(lga))
+                """
+            ).fetchall()
+            fail_map = {r["lga_key"]: int(r["fail_cnt"]) for r in fail_rows}
+
+            # Check jobs that explicitly targeted each LGA and completed
+            completed_lgas: set[str] = set()
+            for job in self.list_jobs(limit=500):
+                if job.status in (JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_ERRORS):
+                    for l in job.config.lgas:
+                        completed_lgas.add(l.strip().upper())
+
+        summary: list[dict[str, Any]] = []
+        for lga in KATSINA_LGAS:
+            key = lga.strip().upper()
+            m_info = member_map.get(key, {})
+            unique_members = int(m_info.get("unique_members", 0) or 0)
+            wards_count = int(m_info.get("wards_count", 0) or 0)
+            pu_count = int(m_info.get("pu_count", 0) or 0)
+            errors = fail_map.get(key, 0)
+
+            if key in completed_lgas and unique_members > 0:
+                status = "COMPLETED"
+            elif unique_members > 0:
+                status = "PARTIAL / IN_PROGRESS"
+            else:
+                status = "PENDING"
+
+            summary.append(
+                {
+                    "lga": lga,
+                    "status": status,
+                    "wards": wards_count,
+                    "polling_units": pu_count,
+                    "unique_members": unique_members,
+                    "unresolved_errors": errors,
+                }
+            )
+        return summary

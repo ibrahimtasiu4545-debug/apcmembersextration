@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from pathlib import Path
+from typing import Callable, Optional
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -17,6 +18,7 @@ from openpyxl.utils import get_column_letter
 from app.config.constants import EXCEL_MAX_ROWS_PER_SHEET, FIELD_LABELS
 from app.models.job import ExtractionJob
 from app.models.member import MemberRecord, utc_now_iso
+from app.storage.json_store import get_job_lga_prefix
 
 
 def _sanitize_sheet_title(raw_title: str, used_titles: set[str]) -> str:
@@ -52,9 +54,12 @@ class ExcelReporter:
         job: ExtractionJob,
         members: list[MemberRecord],
         excel_dir: Path,
-        filename: str = "APC_Membership_Report.xlsx",
+        filename: Optional[str] = None,
+        on_progress: Optional[Callable[[int, str], None]] = None,
     ) -> list[Path]:
         """Generate single Excel workbook with Ward-level worksheets."""
+        if on_progress:
+            on_progress(0, "Preparing Excel workbook...")
         excel_dir.mkdir(parents=True, exist_ok=True)
         selected_fields = list(job.config.selected_fields)
         for req in ("member_id", "lga", "ward", "polling_unit"):
@@ -92,13 +97,17 @@ class ExcelReporter:
         if not unique_members:
             ws_name = _sanitize_sheet_title("No Members", used_titles)
             self._create_members_sheet(wb, ws_name, headers, selected_fields, [])
+            if on_progress:
+                on_progress(90, "No member rows to write")
         else:
             by_ward: dict[tuple[str, str], list[MemberRecord]] = defaultdict(list)
             for m in unique_members:
                 by_ward[(m.lga or "Unspecified", m.ward or "Unspecified")].append(m)
 
             multiple_lgas = len({lga for lga, _ in by_ward.keys()}) > 1
-            for (lga_name, ward_name), ward_members in sorted(by_ward.items()):
+            ward_items = sorted(by_ward.items())
+            total_wards = len(ward_items)
+            for w_idx, ((lga_name, ward_name), ward_members) in enumerate(ward_items, start=1):
                 base_title = f"{lga_name[:12]}-{ward_name}" if multiple_lgas else ward_name
                 total = len(ward_members)
                 chunk_idx = 0
@@ -108,10 +117,20 @@ class ExcelReporter:
                     sheet_name = _sanitize_sheet_title(raw_name, used_titles)
                     chunk = ward_members[start : start + EXCEL_MAX_ROWS_PER_SHEET]
                     self._create_members_sheet(wb, sheet_name, headers, selected_fields, chunk)
+                if on_progress:
+                    pct = 10 + int((w_idx / max(1, total_wards)) * 80)
+                    on_progress(pct, f"Writing Excel sheet {w_idx}/{total_wards}: {ward_name}...")
 
         wb.remove(default_ws)
+        if not filename:
+            lga_prefix = get_job_lga_prefix(job, unique_members)
+            filename = f"{lga_prefix}_APC_Membership_Report.xlsx"
         output_path = excel_dir / filename
+        if on_progress:
+            on_progress(95, f"Saving {filename}...")
         wb.save(str(output_path))
+        if on_progress:
+            on_progress(100, "Excel workbook complete")
         return [output_path]
 
     def _build_summary_sheet(

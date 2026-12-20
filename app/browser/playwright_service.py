@@ -21,10 +21,12 @@ class PlaywrightService:
         headless: bool = False,
         storage_state_path: Optional[Path] = None,
         timeout_ms: int = 30_000,
+        block_non_essential_assets: bool = True,
     ) -> None:
         self.headless = headless
         self.storage_state_path = storage_state_path
         self.timeout_ms = timeout_ms
+        self.block_non_essential_assets = block_non_essential_assets
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
@@ -63,8 +65,26 @@ class PlaywrightService:
 
         self._context = self._browser.new_context(**context_kwargs)
         self._context.set_default_timeout(self.timeout_ms)
+        if self.block_non_essential_assets:
+            self._context.route("**/*", self._handle_route)
         self._page = self._context.new_page()
         return self._page
+
+    @staticmethod
+    def _handle_route(route) -> None:
+        """Abort decorative fonts, media, and non-member images while preserving CSS/JS/XHR/auth."""
+        req = route.request
+        rtype = req.resource_type
+        if rtype in ("font", "media"):
+            route.abort()
+            return
+        if rtype == "image":
+            url_low = req.url.lower()
+            # Keep member photos or captcha/verification images; block decorative logos/avatars
+            if any(k in url_low for k in ("logo", "avatar-", "favicon", "banner")):
+                route.abort()
+                return
+        route.continue_()
 
     def save_session_state(self) -> None:
         """Persist authenticated cookies/localStorage to storage_state_path."""

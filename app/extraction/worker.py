@@ -16,6 +16,7 @@ class ExtractionWorker(QObject):
     """Background worker emitting Qt signals for live UI updates."""
 
     progress_updated = Signal(object)  # ExtractionJob
+    telemetry_updated = Signal(object)  # JobTelemetry
     log_received = Signal(str)
     finished = Signal(object)  # ExtractionJob
     error_occurred = Signal(str)
@@ -43,6 +44,7 @@ class ExtractionWorker(QObject):
                 password=self.password,
                 on_progress=lambda j: self.progress_updated.emit(j),
                 on_log=lambda msg: self.log_received.emit(msg),
+                on_telemetry=lambda t: self.telemetry_updated.emit(t),
             )
             self.finished.emit(result)
         except Exception as exc:

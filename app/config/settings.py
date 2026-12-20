@@ -47,6 +47,14 @@ class AppSettings:
     default_delay_seconds: float = 0.4
     default_detail_delay_seconds: float = 0.2
     default_max_retries: int = 3
+    db_batch_size: int = 100
+    photo_max_dimension: int = 320
+    photo_jpeg_quality: int = 80
+    photo_workers: int = 3
+    detail_concurrency_initial: int = 5
+    detail_concurrency_min: int = 2
+    detail_concurrency_max: int = 15
+    block_non_essential_assets: bool = True
     retention_days: int = 90
     encrypt_sensitive_exports: bool = False
     allow_photo_capture: bool = True

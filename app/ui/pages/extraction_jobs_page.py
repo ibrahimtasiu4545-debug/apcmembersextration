@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.config.constants import JobStatus
+from app.extraction.metrics import JobTelemetry
 from app.models.job import ExtractionJob
 from app.storage.database import DatabaseManager
 
@@ -93,37 +94,44 @@ class ExtractionJobsPage(QWidget):
         self.progress_bar.setValue(0)
         prog_lay.addWidget(self.progress_bar)
 
+        # 4 Telemetry Sub-Panels (Extraction, Performance & ETA, Photos, Database)
         metrics_grid = QGridLayout()
         self.lbl_lga = QLabel("Current LGA: —")
         self.lbl_ward = QLabel("Current Ward: —")
         self.lbl_ward_progress = QLabel("Wards in LGA: 0 / 0  (Covered: 0)")
         self.lbl_pu = QLabel("Current Polling Unit: —")
-        self.lbl_pu_progress = QLabel("Polling Units Done: 0 / 0")
-        self.lbl_page = QLabel("Current Page: 0")
-        self.lbl_pages_done = QLabel("Pages Completed: 0")
-        self.lbl_discovered = QLabel("Discovered: 0")
-        self.lbl_saved = QLabel("Saved: 0")
-        self.lbl_dups = QLabel("Duplicates: 0")
-        self.lbl_failed = QLabel("Errors: 0")
-        self.lbl_elapsed = QLabel("Elapsed: 00:00:00")
+        self.lbl_page = QLabel("Current Page: 0  (Done: 0)")
+        self.lbl_accounting = QLabel("Fetched: 0 | Parsed: 0 | Saved: 0 | Dups: 0 | Failed: 0")
 
-        for idx, lbl in enumerate(
-            [
-                self.lbl_lga,
-                self.lbl_ward,
-                self.lbl_ward_progress,
-                self.lbl_pu,
-                self.lbl_pu_progress,
-                self.lbl_page,
-                self.lbl_pages_done,
-                self.lbl_discovered,
-                self.lbl_saved,
-                self.lbl_dups,
-                self.lbl_failed,
-                self.lbl_elapsed,
-            ]
-        ):
-            metrics_grid.addWidget(lbl, idx // 3, idx % 3)
+        self.lbl_speed = QLabel("Speed: 0.0 rec/min (Avg: 0.0)")
+        self.lbl_eta = QLabel("ETA: Calculating ETA...")
+        self.lbl_eta.setStyleSheet("font-weight: 600; color: #0B5D3B;")
+        self.lbl_elapsed = QLabel("Elapsed: 00:00:00")
+        self.lbl_concurrency = QLabel("Concurrency: 5 (2–15, Max: 5)")
+        self.lbl_requests = QLabel("Requests: 0 ok / 0 fail / 0 retry (Avg: 0 ms)")
+
+        self.lbl_photos = QLabel("Photos: 0 discovered | 0 done | 0 pending | 0 failed (0%)")
+        self.lbl_db_status = QLabel("DB: WAL Active | Batch: 100 | Status: Idle")
+        self.lbl_checkpoint = QLabel("Last Checkpoint: — | DB Errors: 0")
+
+        telemetry_labels = [
+            self.lbl_lga,
+            self.lbl_ward,
+            self.lbl_ward_progress,
+            self.lbl_pu,
+            self.lbl_page,
+            self.lbl_elapsed,
+            self.lbl_accounting,
+            self.lbl_speed,
+            self.lbl_eta,
+            self.lbl_concurrency,
+            self.lbl_requests,
+            self.lbl_photos,
+            self.lbl_db_status,
+            self.lbl_checkpoint,
+        ]
+        for idx, lbl in enumerate(telemetry_labels):
+            metrics_grid.addWidget(lbl, idx // 2, idx % 2)
         prog_lay.addLayout(metrics_grid)
         root.addWidget(prog_card)
 
@@ -168,15 +176,11 @@ class ExtractionJobsPage(QWidget):
             f"Wards in LGA: {job.current_ward_index} / {job.total_wards_in_lga}  (Covered: {job.wards_covered_total})"
         )
         self.lbl_pu.setText(f"Current Polling Unit: {job.current_polling_unit or '—'}")
-        self.lbl_pu_progress.setText(
-            f"Polling Units Done: {job.polling_units_completed} / {job.total_polling_units_estimated}"
+        self.lbl_page.setText(f"Current Page: {job.current_page}  (Done: {job.pages_completed})")
+        self.lbl_accounting.setText(
+            f"Fetched: {job.records_discovered:,} | Saved: {job.records_saved:,} | "
+            f"Dups: {job.duplicates_detected:,} | Failed: {job.failed_records_count:,}"
         )
-        self.lbl_page.setText(f"Current Page: {job.current_page}")
-        self.lbl_pages_done.setText(f"Pages Completed: {job.pages_completed}")
-        self.lbl_discovered.setText(f"Discovered: {job.records_discovered:,}")
-        self.lbl_saved.setText(f"Saved: {job.records_saved:,}")
-        self.lbl_dups.setText(f"Duplicates: {job.duplicates_detected:,}")
-        self.lbl_failed.setText(f"Errors: {job.failed_records_count:,}")
 
         if job.status in (JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_ERRORS):
             self.progress_bar.setValue(100)
@@ -221,6 +225,43 @@ class ExtractionJobsPage(QWidget):
             self._elapsed_timer.stop()
 
         self._refresh_failures(job.job_id)
+
+    def bind_telemetry(self, t: JobTelemetry) -> None:
+        """Update live speed, ETA, concurrency, photo queue, and DB batch metrics."""
+        self.lbl_accounting.setText(
+            f"Fetched: {t.records_fetched:,} | Parsed: {t.records_parsed:,} | "
+            f"Saved: {t.records_committed:,} | Dups: {t.duplicates_skipped:,} | "
+            f"Failed: {t.records_failed:,} | Retry: {t.records_retrying:,}"
+        )
+        self.lbl_speed.setText(
+            f"Speed: {t.current_rpm:.1f} rec/min  (Avg: {t.avg_rpm:.1f} rec/min)"
+        )
+        eta_extra = (
+            f" | Est. Finish: {t.eta_completion_time} ({t.eta_confidence})"
+            if t.eta_seconds is not None
+            else f" ({t.eta_confidence})"
+        )
+        self.lbl_eta.setText(f"ETA: {t.eta_display}{eta_extra}")
+        self.lbl_concurrency.setText(
+            f"Concurrency: {t.current_concurrency} ({t.min_concurrency}–{t.max_concurrency}, Max: {t.max_concurrency_reached})"
+        )
+        self.lbl_requests.setText(
+            f"Requests: {t.requests_ok:,} ok / {t.requests_failed:,} fail / {t.requests_retried:,} retry "
+            f"(Avg: {t.avg_detail_ms:.0f} ms)"
+        )
+        self.lbl_photos.setText(
+            f"Photos: {t.photos_discovered:,} found | {t.photos_processed:,} done | "
+            f"{t.photos_pending:,} pending | {t.photos_failed:,} failed ({t.photo_completion_pct:.1f}%)"
+        )
+        self.lbl_db_status.setText(
+            f"DB: {t.db_persistence_status} | Batch: {t.db_batch_size} | {t.db_last_batch_status}"
+        )
+        self.lbl_checkpoint.setText(
+            f"Last Checkpoint: {t.last_checkpoint} | DB Errors: {t.db_write_errors}"
+        )
+        if t.ward_progress_pct > 0:
+            self.progress_bar.setValue(int(t.ward_progress_pct))
+            self.progress_bar.setFormat(f"{t.ward_progress_pct:.1f}% (Current Ward)")
 
     def append_log(self, message: str) -> None:
         self.log_box.appendPlainText(message)
