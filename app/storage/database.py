@@ -286,6 +286,35 @@ class DatabaseManager:
             ).fetchall()
             return [self._row_to_job(r) for r in rows]
 
+    def get_latest_unfinished_job(self) -> Optional[ExtractionJob]:
+        """Return the most recent unfinished job (prioritizing interrupted RUNNING jobs)."""
+        unfinished_statuses = (
+            JobStatus.RUNNING.value,
+            JobStatus.PENDING.value,
+            JobStatus.WAITING_VERIFICATION.value,
+            JobStatus.PAUSED.value,
+        )
+        placeholders = ", ".join("?" for _ in unfinished_statuses)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM extraction_jobs
+                WHERE status IN ({placeholders})
+                ORDER BY
+                    CASE status
+                        WHEN 'RUNNING' THEN 0
+                        WHEN 'PENDING' THEN 1
+                        WHEN 'WAITING_VERIFICATION' THEN 2
+                        WHEN 'PAUSED' THEN 3
+                        ELSE 4
+                    END ASC,
+                    COALESCE(started_at, created_at) DESC
+                LIMIT 1
+                """,
+                unfinished_statuses,
+            ).fetchone()
+            return self._row_to_job(row) if row else None
+
     def delete_job(self, job_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM extraction_jobs WHERE job_id = ?", (job_id,))

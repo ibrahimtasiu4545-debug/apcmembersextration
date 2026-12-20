@@ -58,6 +58,7 @@ class AppSettings:
     retention_days: int = 90
     encrypt_sensitive_exports: bool = False
     allow_photo_capture: bool = True
+    auto_resume_unfinished_jobs: bool = True
 
     @classmethod
     def config_file_path(cls) -> Path:

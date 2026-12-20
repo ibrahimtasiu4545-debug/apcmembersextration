@@ -69,10 +69,16 @@ class SettingsPage(QWidget):
         self.chk_encrypt_exports = QCheckBox("Enable sensitive export archive encryption option")
         self.chk_encrypt_exports.setChecked(self.settings.encrypt_sensitive_exports)
 
+        self.chk_auto_resume = QCheckBox(
+            "Automatically check for and resume unfinished extraction jobs on launch"
+        )
+        self.chk_auto_resume.setChecked(self.settings.auto_resume_unfinished_jobs)
+
         form.addRow("Exports Root Directory:", dir_row)
         form.addRow("Data Retention (Days):", self.spn_retention)
         form.addRow("Photographs:", self.chk_allow_photos)
         form.addRow("Archive Encryption:", self.chk_encrypt_exports)
+        form.addRow("Startup Recovery:", self.chk_auto_resume)
         lay.addLayout(form)
 
         btn_row = QHBoxLayout()
@@ -102,6 +108,7 @@ class SettingsPage(QWidget):
         self.settings.retention_days = self.spn_retention.value()
         self.settings.allow_photo_capture = self.chk_allow_photos.isChecked()
         self.settings.encrypt_sensitive_exports = self.chk_encrypt_exports.isChecked()
+        self.settings.auto_resume_unfinished_jobs = self.chk_auto_resume.isChecked()
         self.settings.save()
         QMessageBox.information(self, "Settings Saved", "Application settings updated successfully.")
 

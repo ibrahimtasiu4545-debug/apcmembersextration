@@ -45,6 +45,7 @@ class MainWindow(QMainWindow):
         settings: AppSettings,
         cred_mgr: CredentialManager,
         auto_start_preset: Optional[str] = None,
+        auto_resume: bool = True,
     ) -> None:
         super().__init__()
         self.db = db
@@ -59,6 +60,8 @@ class MainWindow(QMainWindow):
 
         if auto_start_preset:
             QTimer.singleShot(500, lambda: self._start_saved_preset(auto_start_preset))
+        elif auto_resume and self.settings.auto_resume_unfinished_jobs:
+            QTimer.singleShot(600, self._check_and_auto_resume_unfinished_job)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -199,6 +202,27 @@ class MainWindow(QMainWindow):
         job = ExtractionJob(job_id=job_id, config=config, status=JobStatus.PENDING)
         self.db.create_job(job)
         self._launch_worker(job, creds[0], creds[1])
+
+    def _check_and_auto_resume_unfinished_job(self) -> None:
+        """Automatically detect and resume the latest unfinished extraction job on app startup."""
+        if self._worker_thread and self._worker_thread.isRunning():
+            return
+        job = self.db.get_latest_unfinished_job()
+        if not job:
+            return
+        username = self.settings.portal_username.strip()
+        if not username:
+            return
+        password = self.cred_mgr.get_password(username)
+        if not password:
+            return
+
+        self._switch_page(3)
+        self.page_jobs.append_log(
+            f"Unfinished job detected on launch: {job.job_id} ({job.config.job_name}) "
+            f"[previous status: {job.status.value}]. Auto-resuming from last checkpoint..."
+        )
+        self._launch_worker(job, username, password)
 
     def _resume_job(self, job_id: str) -> None:
         if self._worker_thread and self._worker_thread.isRunning():

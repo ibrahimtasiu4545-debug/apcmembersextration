@@ -168,3 +168,63 @@ def test_lga_coverage_summary_34_lgas(tmp_path: Path) -> None:
     assert by_lga["BAKORI"]["unique_members"] == 1
     assert by_lga["CHARANCHI"]["status"] == "PARTIAL / IN_PROGRESS"
     assert by_lga["ZANGO"]["status"] == "PENDING"
+
+
+def test_get_latest_unfinished_job_prioritizes_running(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "resume.db")
+    cfg = ExtractionConfig(
+        job_name="Resume Test",
+        portal_url="https://apcregistration.com",
+        login_url="https://apcregistration.com/admin/login",
+    )
+    assert db.get_latest_unfinished_job() is None
+
+    db.create_job(
+        ExtractionJob(
+            job_id="Extraction_Job_001",
+            config=cfg,
+            status=JobStatus.COMPLETED,
+            created_at="2026-12-20T01:00:00+00:00",
+        )
+    )
+    db.create_job(
+        ExtractionJob(
+            job_id="Extraction_Job_002",
+            config=cfg,
+            status=JobStatus.CANCELLED,
+            created_at="2026-12-20T02:00:00+00:00",
+        )
+    )
+    db.create_job(
+        ExtractionJob(
+            job_id="Extraction_Job_003",
+            config=cfg,
+            status=JobStatus.FAILED,
+            created_at="2026-12-20T03:00:00+00:00",
+        )
+    )
+    # Completed/cancelled/failed are not auto-resumed
+    assert db.get_latest_unfinished_job() is None
+
+    db.create_job(
+        ExtractionJob(
+            job_id="Extraction_Job_004",
+            config=cfg,
+            status=JobStatus.PAUSED,
+            created_at="2026-12-20T04:00:00+00:00",
+        )
+    )
+    unfinished = db.get_latest_unfinished_job()
+    assert unfinished is not None and unfinished.job_id == "Extraction_Job_004"
+
+    db.create_job(
+        ExtractionJob(
+            job_id="Extraction_Job_005",
+            config=cfg,
+            status=JobStatus.RUNNING,
+            created_at="2026-12-20T03:30:00+00:00",
+        )
+    )
+    # Interrupted RUNNING job takes priority over PAUSED
+    unfinished = db.get_latest_unfinished_job()
+    assert unfinished is not None and unfinished.job_id == "Extraction_Job_005"

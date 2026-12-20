@@ -18,6 +18,7 @@ from app.ui.theme import APP_STYLESHEET
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--start-preset", dest="start_preset", default=None)
+    parser.add_argument("--no-auto-resume", dest="no_auto_resume", action="store_true")
     args, qt_args = parser.parse_known_args(sys.argv[1:])
 
     setup_logging()
@@ -33,6 +34,7 @@ def main() -> int:
         settings=settings,
         cred_mgr=cred_mgr,
         auto_start_preset=args.start_preset,
+        auto_resume=not args.no_auto_resume,
     )
     window.show()
     return app.exec()
