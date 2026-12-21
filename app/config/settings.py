@@ -31,6 +31,31 @@ def get_default_exports_dir() -> Path:
     return exports_dir
 
 
+def _resolve_portable_path(raw: str, default_path: Path) -> str:
+    """Resolve relative paths against the app base directory so the project is portable across drives."""
+    text = (raw or "").strip()
+    if not text:
+        return str(default_path)
+    p = Path(text)
+    if not p.is_absolute():
+        return str((get_app_base_dir() / p).resolve())
+    return str(p)
+
+
+def _to_portable_path(raw: str) -> str:
+    """Store paths inside the project folder as relative paths for drive portability."""
+    text = (raw or "").strip()
+    if not text:
+        return text
+    base = get_app_base_dir().resolve()
+    p = Path(text)
+    resolved = (base / p).resolve() if not p.is_absolute() else p.resolve()
+    try:
+        return resolved.relative_to(base).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
 @dataclass
 class AppSettings:
     """Persistent application settings (never stores raw passwords or tokens)."""
@@ -60,6 +85,14 @@ class AppSettings:
     allow_photo_capture: bool = True
     auto_resume_unfinished_jobs: bool = True
 
+    def __post_init__(self) -> None:
+        self.exports_root_dir = _resolve_portable_path(
+            self.exports_root_dir, get_default_exports_dir()
+        )
+        self.database_path = _resolve_portable_path(
+            self.database_path, get_default_data_dir() / "apc_membership.db"
+        )
+
     @classmethod
     def config_file_path(cls) -> Path:
         return get_default_data_dir() / "settings.json"
@@ -82,4 +115,7 @@ class AppSettings:
     def save(self) -> None:
         path = self.config_file_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        payload = asdict(self)
+        payload["exports_root_dir"] = _to_portable_path(self.exports_root_dir)
+        payload["database_path"] = _to_portable_path(self.database_path)
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
