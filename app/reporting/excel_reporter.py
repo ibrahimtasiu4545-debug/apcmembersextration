@@ -16,7 +16,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from app.config.constants import EXCEL_MAX_ROWS_PER_SHEET, FIELD_LABELS
-from app.models.job import ExtractionJob
+from app.models.job import DuplicateRecord, ExtractionJob, LgaReconciliation
 from app.models.member import MemberRecord, utc_now_iso
 from app.storage.json_store import get_job_lga_prefix
 
@@ -56,8 +56,11 @@ class ExcelReporter:
         excel_dir: Path,
         filename: Optional[str] = None,
         on_progress: Optional[Callable[[int, str], None]] = None,
+        reconciliations: Optional[dict[str, LgaReconciliation]] = None,
+        duplicate_records: Optional[list[DuplicateRecord]] = None,
+        dup_counts_by_lga_ward: Optional[dict[tuple[str, str], int]] = None,
     ) -> list[Path]:
-        """Generate single Excel workbook with Ward-level worksheets."""
+        """Generate single Excel workbook with Ward-level worksheets, duplicates, and site parity."""
         if on_progress:
             on_progress(0, "Preparing Excel workbook...")
         excel_dir.mkdir(parents=True, exist_ok=True)
@@ -68,7 +71,10 @@ class ExcelReporter:
 
         # Deduplicate and sort by LGA -> Ward -> Polling Unit -> Member ID
         unique_map: dict[str, MemberRecord] = {}
+        in_list_dups: list[MemberRecord] = []
         for m in members:
+            if m.member_id in unique_map:
+                in_list_dups.append(m)
             unique_map[m.member_id] = m
         unique_members = sorted(
             unique_map.values(),
@@ -80,15 +86,43 @@ class ExcelReporter:
             ),
         )
 
+        # Merge any in-list duplicates into duplicate_records & per-ward counts
+        effective_dup_records = list(duplicate_records or [])
+        effective_dup_counts: dict[tuple[str, str], int] = dict(dup_counts_by_lga_ward or {})
+        for d in in_list_dups:
+            k = ((d.lga or "").strip().upper(), (d.ward or "").strip().upper())
+            effective_dup_counts[k] = effective_dup_counts.get(k, 0) + 1
+            effective_dup_records.append(
+                DuplicateRecord(
+                    job_id=job.job_id,
+                    member_id=d.member_id,
+                    lga=d.lga,
+                    ward=d.ward,
+                )
+            )
+
         wb = openpyxl.Workbook()
         default_ws = wb.active
         used_titles: set[str] = {"Summary", "LGA & Ward Summary"}
 
-        # 1. Summary Worksheet
-        self._build_summary_sheet(wb, job, unique_members)
+        # 1. Summary Worksheet (including Duplicates & Site Parity)
+        self._build_summary_sheet(
+            wb,
+            job,
+            unique_members,
+            reconciliations=reconciliations or {},
+            duplicate_records=effective_dup_records,
+            dup_counts_by_lga_ward=effective_dup_counts,
+            in_list_dup_count=len(in_list_dups),
+        )
 
-        # 2. LGA & Ward Summary Worksheet
-        self._build_lga_ward_summary_sheet(wb, unique_members)
+        # 2. LGA & Ward Summary Worksheet (with Site Total, Duplicates, Missing & Parity)
+        self._build_lga_ward_summary_sheet(
+            wb,
+            unique_members,
+            reconciliations=reconciliations or {},
+            dup_counts_by_lga_ward=effective_dup_counts,
+        )
 
         # 3. Separate worksheet per Ward (with Polling Unit column included)
         headers = [FIELD_LABELS.get(f, f.replace("_", " ").title()) for f in selected_fields]
@@ -138,13 +172,17 @@ class ExcelReporter:
         wb: openpyxl.Workbook,
         job: ExtractionJob,
         unique_members: list[MemberRecord],
+        reconciliations: Optional[dict[str, LgaReconciliation]] = None,
+        duplicate_records: Optional[list[DuplicateRecord]] = None,
+        dup_counts_by_lga_ward: Optional[dict[tuple[str, str], int]] = None,
+        in_list_dup_count: int = 0,
     ) -> None:
         ws = wb.create_sheet(title="Summary")
         ws.views.sheetView[0].showGridLines = True
 
         ws["A1"] = "APC Membership Data Extraction Report — Summary"
         ws["A1"].font = self.TITLE_FONT
-        ws.merge_cells("A1:B1")
+        ws.merge_cells("A1:E1")
 
         scope_lgas = (
             job.config.lgas[0]
@@ -155,6 +193,36 @@ class ExcelReporter:
                 else "All Authorized Katsina LGAs (34)"
             )
         )
+
+        # Compute site total across LGAs present in this report
+        rec_map = reconciliations or {}
+        report_lgas = sorted({(m.lga or "").strip().upper() for m in unique_members if m.lga})
+        known_site_totals = [
+            rec_map[lk].site_total
+            for lk in report_lgas
+            if lk in rec_map and rec_map[lk].site_total is not None
+        ]
+        total_site_count: Optional[int] = (
+            sum(known_site_totals) if known_site_totals and len(known_site_totals) == len(report_lgas) else None
+        )
+        total_dups = max(
+            job.duplicates_detected,
+            in_list_dup_count,
+            sum((dup_counts_by_lga_ward or {}).values()),
+        )
+        missing_str: object = (
+            max(0, total_site_count - len(unique_members))
+            if total_site_count is not None
+            else "Not Verified"
+        )
+        if total_site_count is not None:
+            parity_status = (
+                "EXACT MATCH"
+                if len(unique_members) >= total_site_count and job.failed_records_count == 0
+                else ("HAS ERRORS" if job.failed_records_count > 0 else "MISSING RECORDS")
+            )
+        else:
+            parity_status = "Not Verified Against Site"
 
         rows = [
             ("Job ID", job.job_id),
@@ -167,8 +235,11 @@ class ExcelReporter:
             ("Organization", "LGA → Ward → Polling Unit (Separate Sheet per Ward)"),
             ("Total Records Processed", job.records_discovered),
             ("Unique Records Saved", len(unique_members)),
-            ("Duplicates Detected", job.duplicates_detected),
+            ("Duplicates Detected", total_dups),
             ("Failed Records", job.failed_records_count),
+            ("Site Total (Portal)", total_site_count if total_site_count is not None else "Not Verified"),
+            ("Missing / Variance (Site - Saved)", missing_str),
+            ("Site Parity Status", parity_status),
             ("Pages Completed", job.pages_completed),
             ("Completion Status", job.status.value),
         ]
@@ -183,18 +254,79 @@ class ExcelReporter:
             c2.border = self.THIN_BORDER
             c2.alignment = Alignment(horizontal="left")
 
-        ws.column_dimensions["A"].width = 30
-        ws.column_dimensions["B"].width = 58
+        # Duplicates Breakdown Section on Summary Page (whenever duplicates were found)
+        dup_list = duplicate_records or []
+        dup_by_lw = {k: v for k, v in (dup_counts_by_lga_ward or {}).items() if v > 0}
+        if total_dups > 0 or dup_list or dup_by_lw:
+            next_row = len(rows) + 5
+            hdr_cell = ws.cell(
+                row=next_row,
+                column=1,
+                value=f"Duplicates Found Summary ({total_dups:,} total duplicate occurrence(s))",
+            )
+            hdr_cell.font = self.TITLE_FONT
+            ws.merge_cells(start_row=next_row, start_column=1, end_row=next_row, end_column=5)
+
+            if dup_list:
+                tbl_row = next_row + 1
+                for c_idx, h_txt in enumerate(
+                    ["Member ID", "LGA", "Ward", "Page", "Occurrences"], start=1
+                ):
+                    hc = ws.cell(row=tbl_row, column=c_idx, value=h_txt)
+                    hc.font = self.HEADER_FONT
+                    hc.fill = self.HEADER_FILL
+                    hc.border = self.THIN_BORDER
+                for d_idx, dup in enumerate(dup_list[:500], start=tbl_row + 1):
+                    vals = [
+                        dup.member_id,
+                        dup.lga or "—",
+                        dup.ward or "—",
+                        dup.page_number or "—",
+                        dup.occurrence_count,
+                    ]
+                    for c_idx, v in enumerate(vals, start=1):
+                        dc = ws.cell(row=d_idx, column=c_idx, value=v)
+                        dc.font = self.BODY_FONT
+                        dc.border = self.THIN_BORDER
+            elif dup_by_lw:
+                tbl_row = next_row + 1
+                for c_idx, h_txt in enumerate(["LGA", "Ward", "Duplicates Found"], start=1):
+                    hc = ws.cell(row=tbl_row, column=c_idx, value=h_txt)
+                    hc.font = self.HEADER_FONT
+                    hc.fill = self.HEADER_FILL
+                    hc.border = self.THIN_BORDER
+                for d_idx, ((lga_k, ward_k), cnt) in enumerate(sorted(dup_by_lw.items()), start=tbl_row + 1):
+                    for c_idx, v in enumerate([lga_k or "—", ward_k or "—", cnt], start=1):
+                        dc = ws.cell(row=d_idx, column=c_idx, value=v)
+                        dc.font = self.BODY_FONT
+                        dc.border = self.THIN_BORDER
+
+        ws.column_dimensions["A"].width = 32
+        ws.column_dimensions["B"].width = 42
+        ws.column_dimensions["C"].width = 24
+        ws.column_dimensions["D"].width = 14
+        ws.column_dimensions["E"].width = 16
 
     def _build_lga_ward_summary_sheet(
         self,
         wb: openpyxl.Workbook,
         unique_members: list[MemberRecord],
+        reconciliations: Optional[dict[str, LgaReconciliation]] = None,
+        dup_counts_by_lga_ward: Optional[dict[tuple[str, str], int]] = None,
     ) -> None:
         ws = wb.create_sheet(title="LGA & Ward Summary")
         ws.freeze_panes = "A2"
 
-        headers = ["LGA", "Ward", "Polling Units", "Member Count"]
+        headers = [
+            "LGA",
+            "Ward",
+            "Polling Units",
+            "Site Total",
+            "Extracted",
+            "Duplicates Found",
+            "Missing / Variance",
+            "Match Status",
+        ]
         for col_idx, h in enumerate(headers, start=1):
             cell = ws.cell(row=1, column=col_idx, value=h)
             cell.font = self.HEADER_FONT
@@ -205,22 +337,60 @@ class ExcelReporter:
         for m in unique_members:
             grouped[(m.lga or "Unspecified", m.ward or "Unspecified")].append(m)
 
+        rec_map = reconciliations or {}
+        dup_map = dup_counts_by_lga_ward or {}
+
         for row_idx, ((lga, ward), recs) in enumerate(sorted(grouped.items()), start=2):
             pu_count = len({m.polling_unit for m in recs if m.polling_unit})
+            lk = lga.strip().upper()
+            wk = ward.strip().upper()
+            rec = rec_map.get(lk)
+            site_ward_total: Optional[int] = None
+            if rec and rec.ward_totals:
+                for w_name, w_tot in rec.ward_totals.items():
+                    if w_name.strip().upper() == wk:
+                        site_ward_total = int(w_tot)
+                        break
+
+            dup_cnt = dup_map.get((lk, wk), 0)
+            extracted_cnt = len(recs)
+            if site_ward_total is not None:
+                missing_val: object = max(0, site_ward_total - extracted_cnt)
+                match_status = "EXACT MATCH" if extracted_cnt >= site_ward_total else "MISSING RECORDS"
+            else:
+                missing_val = "—"
+                match_status = "Not Verified"
+
             ws.cell(row=row_idx, column=1, value=lga).font = self.BODY_FONT
             ws.cell(row=row_idx, column=2, value=ward).font = self.BODY_FONT
             c3 = ws.cell(row=row_idx, column=3, value=pu_count)
             c3.font = self.BODY_FONT
             c3.number_format = "#,##0"
-            c4 = ws.cell(row=row_idx, column=4, value=len(recs))
+            c4 = ws.cell(row=row_idx, column=4, value=site_ward_total if site_ward_total is not None else "—")
             c4.font = self.BODY_FONT
-            c4.number_format = "#,##0"
+            if site_ward_total is not None:
+                c4.number_format = "#,##0"
+            c5 = ws.cell(row=row_idx, column=5, value=extracted_cnt)
+            c5.font = self.BODY_FONT
+            c5.number_format = "#,##0"
+            c6 = ws.cell(row=row_idx, column=6, value=dup_cnt)
+            c6.font = self.BODY_FONT
+            c6.number_format = "#,##0"
+            c7 = ws.cell(row=row_idx, column=7, value=missing_val)
+            c7.font = self.BODY_FONT
+            if isinstance(missing_val, int):
+                c7.number_format = "#,##0"
+            ws.cell(row=row_idx, column=8, value=match_status).font = self.BODY_FONT
 
-        ws.auto_filter.ref = f"A1:D{max(1, len(grouped) + 1)}"
-        ws.column_dimensions["A"].width = 24
-        ws.column_dimensions["B"].width = 28
-        ws.column_dimensions["C"].width = 16
-        ws.column_dimensions["D"].width = 16
+        ws.auto_filter.ref = f"A1:H{max(1, len(grouped) + 1)}"
+        ws.column_dimensions["A"].width = 22
+        ws.column_dimensions["B"].width = 26
+        ws.column_dimensions["C"].width = 15
+        ws.column_dimensions["D"].width = 14
+        ws.column_dimensions["E"].width = 14
+        ws.column_dimensions["F"].width = 18
+        ws.column_dimensions["G"].width = 18
+        ws.column_dimensions["H"].width = 18
 
     def _create_members_sheet(
         self,

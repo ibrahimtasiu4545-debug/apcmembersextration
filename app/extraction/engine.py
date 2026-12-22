@@ -22,7 +22,13 @@ from app.extraction.concurrency import AdaptiveConcurrencyController
 from app.extraction.metrics import JobTelemetry, PerformanceMonitor, StageTimings, classify_error
 from app.extraction.quota_filter import apply_offline_quotas
 from app.extraction.validator import RecordValidator
-from app.models.job import ExtractionConfig, ExtractionJob, FailedRecord, PageCheckpoint
+from app.models.job import (
+    DuplicateRecord,
+    ExtractionConfig,
+    ExtractionJob,
+    FailedRecord,
+    PageCheckpoint,
+)
 from app.models.member import MemberRecord, utc_now_iso
 from app.reporting.excel_reporter import ExcelReporter
 from app.reporting.word_reporter import WordReporter
@@ -248,6 +254,22 @@ class ExtractionEngine:
                 job.current_ward = None
                 emit_progress()
 
+                # Capture the portal's exact total count for this LGA for end-of-day reconciliation
+                try:
+                    site_lga_total = self._with_retries(
+                        lambda: client.get_lga_site_total(job.config.state, lga),
+                        max_retries=job.config.max_retries,
+                        delay=2.0,
+                        check_control=self._check_control_flags,
+                    )
+                    if site_lga_total is not None:
+                        self.db.save_lga_reconciliation(lga, site_lga_total)
+                        emit_log(f"Site total for {lga}: {site_lga_total:,} members.")
+                except (JobPausedError, JobCancelledError, SessionExpiredError, VerificationRequiredError):
+                    raise
+                except Exception as exc:
+                    emit_log(f"Could not read site total for {lga}: {exc}")
+
                 configured_wards = job.config.wards_by_lga.get(lga, [])
                 if not configured_wards:
                     try:
@@ -255,12 +277,25 @@ class ExtractionEngine:
                             lambda: client.get_wards_for_lga(job.config.state, lga),
                             max_retries=job.config.max_retries,
                             delay=2.0,
+                            check_control=self._check_control_flags,
                         )
+                        if portal_wards:
+                            self.db.save_ward_catalog(lga, portal_wards)
+                    except (JobPausedError, JobCancelledError, SessionExpiredError, VerificationRequiredError):
+                        raise
                     except Exception as exc:
-                        emit_log(f"Could not load wards for {lga}: {exc}; processing LGA as single scope.")
-                        portal_wards = []
+                        cached_wards = self.db.get_wards_for_lga(lga)
+                        if cached_wards:
+                            emit_log(
+                                f"Could not load live wards for {lga} ({exc}); using {len(cached_wards)} cached ward(s)."
+                            )
+                            portal_wards = cached_wards
+                        else:
+                            emit_log(f"Could not load wards for {lga}: {exc}; processing LGA as single scope.")
+                            portal_wards = []
                     target_wards = portal_wards if portal_wards else [""]
                 else:
+                    self.db.save_ward_catalog(lga, configured_wards)
                     target_wards = configured_wards
 
                 job.total_wards_in_lga = len(target_wards)
@@ -325,6 +360,8 @@ class ExtractionEngine:
                         curr_page, total_pages, total_ward_recs = client.get_pagination_info()
                         if total_ward_recs is not None:
                             monitor.ward_total_records = total_ward_recs
+                            if ward:
+                                self.db.update_ward_site_total(lga, ward, total_ward_recs)
                         job.current_page = curr_page
                         job.total_pages_estimated = max(job.total_pages_estimated, total_pages)
                         emit_progress()
@@ -386,6 +423,39 @@ class ExtractionEngine:
                                         if err:
                                             detail_errors[rec.member_id] = err
 
+                                    # Automatic recovery retry pass for transient network/detail errors
+                                    if detail_errors:
+                                        for retry_attempt in range(1, 3):
+                                            self._check_control_flags()
+                                            retry_items = [
+                                                (rec, href)
+                                                for rec, href in detail_items
+                                                if rec.member_id in detail_errors
+                                            ]
+                                            if not retry_items:
+                                                break
+                                            wait_s = 3.0 * retry_attempt
+                                            emit_log(
+                                                f"Retrying {len(retry_items)} failed detail fetch(es) "
+                                                f"in {lga}/{job.current_ward} p.{curr_page} (attempt {retry_attempt}/2)..."
+                                            )
+                                            self._sleep_with_control(wait_s)
+                                            retry_results = client.extract_member_details_batch(
+                                                items=retry_items,
+                                                selected_fields=job.config.selected_fields,
+                                                capture_photo=job.config.capture_photos,
+                                                image_manager=image_mgr,
+                                                job_root_dir=dirs["root"],
+                                                batch_size=max(2, concurrency_ctrl.current // 2),
+                                                photo_pipeline=photo_pipeline,
+                                                concurrency_controller=concurrency_ctrl,
+                                            )
+                                            for rec, err in retry_results:
+                                                if not err:
+                                                    detail_errors.pop(rec.member_id, None)
+                                                else:
+                                                    detail_errors[rec.member_id] = err
+
                             validated_batch: list[MemberRecord] = []
                             for base_record, detail_href in rows_with_links:
                                 self._check_control_flags()
@@ -418,6 +488,7 @@ class ExtractionEngine:
                                             page_number=curr_page,
                                             stage=stage_cat,
                                             error_message=str(exc),
+                                            detail_url=detail_href,
                                         )
                                     )
                                     emit_log(f"Error [{stage_cat}] on member {base_record.member_id}: {exc}")
@@ -427,11 +498,27 @@ class ExtractionEngine:
                             for b_start in range(0, len(validated_batch), self.db_batch_size):
                                 b_chunk = validated_batch[b_start : b_start + self.db_batch_size]
                                 try:
-                                    ins_cnt, dup_chunk_cnt = self.db.upsert_members_batch(job.job_id, b_chunk)
+                                    ins_cnt, dup_chunk_cnt, dup_recs = self.db.upsert_members_batch_with_dups(
+                                        job.job_id, b_chunk
+                                    )
                                     saved_cnt += ins_cnt
                                     dup_cnt += dup_chunk_cnt
                                     job.records_saved += ins_cnt
                                     job.duplicates_detected += dup_chunk_cnt
+                                    if dup_recs:
+                                        self.db.record_duplicates(
+                                            job.job_id,
+                                            [
+                                                DuplicateRecord(
+                                                    job_id=job.job_id,
+                                                    member_id=d.member_id,
+                                                    lga=d.lga or lga,
+                                                    ward=d.ward or ward,
+                                                    page_number=curr_page,
+                                                )
+                                                for d in dup_recs
+                                            ],
+                                        )
                                     last_batch_status = f"Committed {len(b_chunk)} rows ({ins_cnt} new, {dup_chunk_cnt} dup)"
                                 except Exception as db_exc:
                                     db_write_errors += 1
@@ -661,6 +748,9 @@ class ExtractionEngine:
                 filtered_members,
                 dirs["excel"],
                 on_progress=cb,
+                reconciliations=self.db.get_all_lga_reconciliations(),
+                duplicate_records=self.db.get_duplicate_records(job_id=job.job_id),
+                dup_counts_by_lga_ward=self.db.get_duplicate_counts_by_lga_ward(job_id=job.job_id),
             )
             for path in excel_files:
                 self.db.record_generated_report(
@@ -735,16 +825,434 @@ class ExtractionEngine:
             on_progress(100, "Reports generated")
         return created_paths
 
+    def verify_and_resolve_lgas(
+        self,
+        lgas: list[str],
+        login_url: str,
+        portal_url: str,
+        state: str,
+        username: str,
+        password: str,
+        resolve_missing: bool = True,
+        headless: bool = False,
+        capture_photos: bool = True,
+        on_log: Optional[Callable[[str], None]] = None,
+        on_progress: Optional[Callable[[int, str], None]] = None,
+    ) -> dict[str, Any]:
+        """Verify each LGA against the live site total and optionally extract missing/failed records.
+
+        Ensures every extracted LGA reaches parity with the site's exact figure, resolves
+        unresolved errors caused by internet interruptions, and records any site duplicates.
+        """
+        self._pause_requested = False
+        self._cancel_requested = False
+
+        def emit_log(msg: str) -> None:
+            logger.info(msg)
+            if on_log:
+                on_log(msg)
+
+        def emit_prog(pct: int, msg: str) -> None:
+            if on_progress:
+                on_progress(max(0, min(100, pct)), msg)
+
+        browser = PlaywrightService(
+            headless=headless,
+            storage_state_path=self.session_state_path,
+            block_non_essential_assets=True,
+        )
+        summary: dict[str, Any] = {
+            "lgas_checked": 0,
+            "records_recovered": 0,
+            "errors_resolved": 0,
+            "duplicates_found": 0,
+            "lga_results": [],
+        }
+
+        try:
+            emit_prog(2, "Launching browser & signing into portal...")
+            browser.start()
+            client = PortalClient(browser)
+            self._with_retries(
+                lambda: client.login(login_url=login_url, username=username, password=password),
+                max_retries=4,
+                delay=3.0,
+                check_control=self._check_control_flags,
+            )
+            self._with_retries(
+                lambda: client.navigate_to_all_members(),
+                max_retries=4,
+                delay=2.0,
+                check_control=self._check_control_flags,
+            )
+
+            filter_opts = client.inspect_filter_options()
+            available_lower = {x.lower(): x for x in filter_opts.lgas}
+            available_keys = list(available_lower.keys())
+
+            total_lgas = max(1, len(lgas))
+            for lga_idx, raw_lga in enumerate(lgas, start=1):
+                self._check_control_flags()
+                lk = raw_lga.strip().lower()
+                portal_lga = available_lower.get(lk)
+                if not portal_lga and available_keys:
+                    matches = difflib.get_close_matches(lk, available_keys, n=1, cutoff=0.8)
+                    portal_lga = available_lower[matches[0]] if matches else raw_lga
+                portal_lga = portal_lga or raw_lga
+
+                base_pct = int(((lga_idx - 1) / total_lgas) * 90) + 5
+                emit_prog(base_pct, f"Checking site total for {portal_lga} ({lga_idx}/{total_lgas})...")
+                emit_log(f"--- Reconciling LGA {lga_idx}/{total_lgas}: {portal_lga} ---")
+
+                site_lga_total = self._with_retries(
+                    lambda: client.get_lga_site_total(state, portal_lga),
+                    max_retries=4,
+                    delay=2.5,
+                    check_control=self._check_control_flags,
+                )
+                self.db.save_lga_reconciliation(portal_lga, site_lga_total)
+                local_lga_ids = self.db.get_existing_member_ids(lga=portal_lga)
+                unresolved_lga = self.db.get_failed_records(unresolved_only=True, lga=portal_lga)
+
+                emit_log(
+                    f"{portal_lga}: Site Total = {site_lga_total if site_lga_total is not None else 'Unknown'} | "
+                    f"Local Unique = {len(local_lga_ids):,} | Unresolved Errors = {len(unresolved_lga)}"
+                )
+
+                portal_wards = self._with_retries(
+                    lambda: client.get_wards_for_lga(state, portal_lga),
+                    max_retries=4,
+                    delay=2.0,
+                    check_control=self._check_control_flags,
+                )
+                if portal_wards:
+                    self.db.save_ward_catalog(portal_lga, portal_wards)
+
+                lga_recovered = 0
+                lga_resolved = 0
+                lga_dups = 0
+                ward_totals: dict[str, int] = {}
+
+                if resolve_missing and (
+                    (site_lga_total is not None and len(local_lga_ids) < site_lga_total)
+                    or len(unresolved_lga) > 0
+                ):
+                    target_job_id = self.db.get_latest_job_id_for_lga(portal_lga)
+                    if not target_job_id:
+                        seq = self.db.next_job_sequence_number()
+                        target_job_id = f"Extraction_Job_{seq:03d}"
+                        rec_cfg = ExtractionConfig(
+                            job_name=f"{portal_lga} Recovery",
+                            portal_url=portal_url,
+                            login_url=login_url,
+                            state=state,
+                            lgas=[portal_lga],
+                            output_formats=[],
+                            capture_photos=capture_photos,
+                            headless=headless,
+                        )
+                        rec_job = ExtractionJob(
+                            job_id=target_job_id,
+                            config=rec_cfg,
+                            status=JobStatus.RUNNING,
+                            started_at=utc_now_iso(),
+                        )
+                        self.db.create_job(rec_job)
+                    target_job = self.db.get_job(target_job_id)
+                    dirs = ensure_job_directory_structure(self.exports_root, target_job_id)
+                    image_mgr = ImageManager(dirs["photos"], max_dimension=320, jpeg_quality=80)
+                    photo_pipeline = PhotoPipeline(image_mgr, max_workers=3, max_queue_size=300)
+                    photo_pipeline.start()
+                    concurrency_ctrl = AdaptiveConcurrencyController(initial=5, minimum=2, maximum=12)
+
+                    try:
+                        local_ward_counts = self.db.get_member_counts_by_ward(portal_lga)
+                        unresolved_by_ward: dict[str, set[str]] = {}
+                        for fr in unresolved_lga:
+                            wk = (fr.ward or "").strip().upper()
+                            unresolved_by_ward.setdefault(wk, set())
+                            if fr.member_id:
+                                unresolved_by_ward[wk].add(fr.member_id)
+
+                        wards_to_scan = portal_wards if portal_wards else [""]
+                        for w_idx, ward in enumerate(wards_to_scan, start=1):
+                            self._check_control_flags()
+                            ward_label = ward or "All Wards"
+                            w_pct = base_pct + int((w_idx / max(1, len(wards_to_scan))) * (85 / total_lgas))
+                            emit_prog(w_pct, f"Checking {portal_lga} / {ward_label} ({w_idx}/{len(wards_to_scan)})...")
+
+                            self._with_retries(
+                                lambda: client.apply_filters(
+                                    state=state,
+                                    lga=portal_lga,
+                                    ward=ward or None,
+                                    gender="",
+                                    age_group="",
+                                    page_size=100,
+                                ),
+                                max_retries=4,
+                                delay=2.0,
+                                check_control=self._check_control_flags,
+                            )
+                            _, _, site_ward_total = client.get_pagination_info()
+                            if ward and site_ward_total is not None:
+                                ward_totals[ward] = site_ward_total
+                                self.db.update_ward_site_total(portal_lga, ward, site_ward_total)
+
+                            wk = ward.strip().upper()
+                            local_w_cnt = local_ward_counts.get(wk, 0) if ward else len(local_lga_ids)
+                            ward_failed_ids = unresolved_by_ward.get(wk, set())
+
+                            if (
+                                site_ward_total is not None
+                                and local_w_cnt >= site_ward_total
+                                and not ward_failed_ids
+                            ):
+                                emit_log(
+                                    f"  [OK] {portal_lga} / {ward_label}: Local {local_w_cnt:,} == Site {site_ward_total:,}"
+                                )
+                                continue
+
+                            emit_log(
+                                f"  [RESOLVING] {portal_lga} / {ward_label}: Local {local_w_cnt:,} vs "
+                                f"Site {site_ward_total if site_ward_total is not None else '?'} "
+                                f"(Unresolved errors: {len(ward_failed_ids)})"
+                            )
+                            seen_in_ward: set[str] = set()
+                            prev_page_ids: set[str] = set()
+                            while True:
+                                self._check_control_flags()
+                                curr_page, _, _ = client.get_pagination_info()
+                                rows_with_links = self._with_retries(
+                                    lambda: client.extract_current_page_rows(portal_url),
+                                    max_retries=4,
+                                    delay=2.0,
+                                    check_control=self._check_control_flags,
+                                )
+                                current_ids = {r.member_id for r, _ in rows_with_links}
+                                if current_ids and current_ids == prev_page_ids:
+                                    break
+                                prev_page_ids = current_ids
+
+                                missing_items: list[tuple[MemberRecord, Optional[str]]] = []
+                                page_site_dups: list[DuplicateRecord] = []
+                                for rec, href in rows_with_links:
+                                    if rec.member_id in seen_in_ward:
+                                        lga_dups += 1
+                                        page_site_dups.append(
+                                            DuplicateRecord(
+                                                job_id=target_job_id,
+                                                member_id=rec.member_id,
+                                                lga=portal_lga,
+                                                ward=ward or rec.ward,
+                                                page_number=curr_page,
+                                            )
+                                        )
+                                        continue
+                                    seen_in_ward.add(rec.member_id)
+
+                                    if rec.member_id not in local_lga_ids or rec.member_id in ward_failed_ids:
+                                        rec.extraction_job_id = target_job_id
+                                        if not rec.lga:
+                                            rec.lga = portal_lga
+                                        if not rec.ward and ward:
+                                            rec.ward = ward
+                                        missing_items.append((rec, href))
+
+                                if page_site_dups:
+                                    self.db.record_duplicates(target_job_id, page_site_dups)
+
+                                if missing_items:
+                                    detail_items = [(r, h) for r, h in missing_items if h]
+                                    detail_errors: dict[str, str] = {}
+                                    selected_fields = (
+                                        target_job.config.selected_fields
+                                        if target_job
+                                        else ExtractionConfig(
+                                            job_name="", portal_url=portal_url, login_url=login_url
+                                        ).selected_fields
+                                    )
+                                    if detail_items:
+                                        batch_res = client.extract_member_details_batch(
+                                            items=detail_items,
+                                            selected_fields=selected_fields,
+                                            capture_photo=capture_photos,
+                                            image_manager=image_mgr,
+                                            job_root_dir=dirs["root"],
+                                            batch_size=concurrency_ctrl.current,
+                                            photo_pipeline=photo_pipeline,
+                                            concurrency_controller=concurrency_ctrl,
+                                        )
+                                        for rec, err in batch_res:
+                                            if err:
+                                                detail_errors[rec.member_id] = err
+
+                                    valid_recs: list[MemberRecord] = []
+                                    for rec, _ in missing_items:
+                                        if rec.member_id in detail_errors:
+                                            continue
+                                        ok, _ = self.validator.validate_and_normalize(rec, selected_fields)
+                                        if ok:
+                                            valid_recs.append(rec)
+
+                                    if valid_recs:
+                                        ins_cnt, dup_cnt, _ = self.db.upsert_members_batch_with_dups(
+                                            target_job_id, valid_recs
+                                        )
+                                        saved_ids = [r.member_id for r in valid_recs]
+                                        local_lga_ids.update(saved_ids)
+                                        lga_recovered += ins_cnt
+                                        lga_dups += dup_cnt
+                                        resolved_now = self.db.mark_failed_records_resolved(
+                                            member_ids=saved_ids, lga=portal_lga
+                                        )
+                                        lga_resolved += resolved_now
+                                        if target_job:
+                                            target_job.records_saved += ins_cnt
+                                            target_job.duplicates_detected += dup_cnt
+                                            target_job.failed_records_count = max(
+                                                0, target_job.failed_records_count - resolved_now
+                                            )
+                                            self.db.update_job(target_job)
+
+                                if not client.go_next_page():
+                                    break
+
+                            # If all members of this ward are now present in DB, mark any remaining
+                            # unresolved errors for those saved member_ids as resolved
+                            if ward_failed_ids:
+                                already_present = [mid for mid in ward_failed_ids if mid in local_lga_ids]
+                                if already_present:
+                                    lga_resolved += self.db.mark_failed_records_resolved(
+                                        member_ids=already_present, lga=portal_lga
+                                    )
+                    finally:
+                        photo_pipeline.shutdown(wait=True)
+
+                    # Re-check final job status if errors were cleared
+                    if target_job:
+                        rem_errs = len(self.db.get_failed_records(job_id=target_job.job_id, unresolved_only=True))
+                        target_job.failed_records_count = rem_errs
+                        if rem_errs == 0 and target_job.status in (
+                            JobStatus.COMPLETED_WITH_ERRORS,
+                            JobStatus.RUNNING,
+                        ):
+                            target_job.status = JobStatus.COMPLETED
+                        if not target_job.completed_at:
+                            target_job.completed_at = utc_now_iso()
+                        self.db.update_job(target_job)
+                elif not resolve_missing and portal_wards:
+                    # Also record ward-level site totals when only verifying
+                    for ward in portal_wards:
+                        self._check_control_flags()
+                        try:
+                            self._with_retries(
+                                lambda: client.apply_filters(
+                                    state=state,
+                                    lga=portal_lga,
+                                    ward=ward,
+                                    gender="",
+                                    age_group="",
+                                ),
+                                max_retries=3,
+                                delay=1.5,
+                                check_control=self._check_control_flags,
+                            )
+                            _, _, w_tot = client.get_pagination_info()
+                            if w_tot is not None:
+                                ward_totals[ward] = w_tot
+                        except Exception:
+                            continue
+
+                if ward_totals:
+                    self.db.save_lga_reconciliation(portal_lga, site_lga_total, ward_totals)
+
+                final_local = len(self.db.get_existing_member_ids(lga=portal_lga))
+                final_errs = len(self.db.get_failed_records(unresolved_only=True, lga=portal_lga))
+                summary["lgas_checked"] += 1
+                summary["records_recovered"] += lga_recovered
+                summary["errors_resolved"] += lga_resolved
+                summary["duplicates_found"] += lga_dups
+                summary["lga_results"].append(
+                    {
+                        "lga": portal_lga,
+                        "site_total": site_lga_total,
+                        "local_total": final_local,
+                        "recovered": lga_recovered,
+                        "errors_resolved": lga_resolved,
+                        "remaining_errors": final_errs,
+                        "duplicates": lga_dups,
+                    }
+                )
+                emit_log(
+                    f"Completed {portal_lga}: Site={site_lga_total} | Local={final_local:,} | "
+                    f"Recovered={lga_recovered:,} | Errors Resolved={lga_resolved} | Remaining Errors={final_errs}"
+                )
+
+            emit_prog(100, "Reconciliation & error resolution complete.")
+            return summary
+        finally:
+            browser.stop()
+
+    def _sleep_with_control(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self._check_control_flags()
+            time.sleep(min(0.5, max(0.05, end - time.monotonic())))
+
     @staticmethod
-    def _with_retries(func, max_retries: int, delay: float):
+    def _is_network_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            k in msg
+            for k in (
+                "err_internet_disconnected",
+                "err_connection_timed_out",
+                "err_connection_reset",
+                "err_connection_refused",
+                "err_name_not_resolved",
+                "err_network_changed",
+                "net::err_",
+                "timed out",
+                "timeout",
+                "failed to fetch",
+                "connection reset",
+                "connection aborted",
+                "temporarily unavailable",
+            )
+        )
+
+    @classmethod
+    def _with_retries(
+        cls,
+        func,
+        max_retries: int,
+        delay: float,
+        check_control: Optional[Callable[[], None]] = None,
+    ):
         attempt = 0
         while True:
+            if check_control:
+                check_control()
             try:
                 return func()
             except (JobPausedError, JobCancelledError, SessionExpiredError, VerificationRequiredError):
                 raise
-            except Exception:
+            except Exception as exc:
                 attempt += 1
-                if attempt > max_retries:
+                effective_max = max(max_retries, 6) if cls._is_network_error(exc) else max_retries
+                if attempt > effective_max:
                     raise
-                time.sleep(delay * (2 ** (attempt - 1)))
+                backoff = min(30.0, delay * (2 ** (attempt - 1)))
+                logger.warning(
+                    "Transient error (%s); retrying in %.1fs (attempt %d/%d)...",
+                    exc,
+                    backoff,
+                    attempt,
+                    effective_max,
+                )
+                end = time.monotonic() + backoff
+                while time.monotonic() < end:
+                    if check_control:
+                        check_control()
+                    time.sleep(min(0.5, max(0.05, end - time.monotonic())))

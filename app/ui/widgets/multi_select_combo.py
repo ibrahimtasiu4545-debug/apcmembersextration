@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
@@ -15,13 +17,24 @@ from PySide6.QtWidgets import (
 
 
 class MultiSelectLgaWidget(QWidget):
-    """Clean dropdown with Single/Multiple LGA selection, Select All, and Clear All."""
+    """Clean dropdown with Single/Multiple selection, Select All, Clear All, and dynamic item reload."""
 
     selection_changed = Signal(list)
 
-    def __init__(self, items: list[str], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        items: list[str],
+        parent: QWidget | None = None,
+        entity_plural: str = "LGAs",
+        all_label: str | None = None,
+        empty_label: str | None = None,
+        show_single_mode_btn: bool = True,
+    ) -> None:
         super().__init__(parent)
         self._items = list(items)
+        self._entity_plural = entity_plural
+        self._all_label = all_label
+        self._empty_label = empty_label or f"None selected — click to choose {entity_plural}"
         self._single_mode = False
 
         layout = QVBoxLayout(self)
@@ -63,10 +76,11 @@ class MultiSelectLgaWidget(QWidget):
         self.btn_mode = QPushButton("Select One by One")
         self.btn_mode.setProperty("class", "secondary")
         self.btn_mode.setCheckable(True)
-        self.btn_mode.setToolTip("Toggle between Multiple LGA selection and One-by-One (Single LGA) selection")
+        self.btn_mode.setToolTip(f"Toggle between Multiple and One-by-One {entity_plural} selection")
         self.btn_mode.clicked.connect(self._toggle_mode)
+        self.btn_mode.setVisible(show_single_mode_btn)
 
-        self.btn_all = QPushButton("Select All LGAs")
+        self.btn_all = QPushButton(f"Select All {entity_plural}")
         self.btn_all.setProperty("class", "secondary")
         self.btn_all.clicked.connect(lambda: self.set_all_checked(True))
 
@@ -75,12 +89,41 @@ class MultiSelectLgaWidget(QWidget):
         self.btn_clear.clicked.connect(lambda: self.set_all_checked(False))
 
         top_row.addWidget(self.combo, 1)
-        top_row.addWidget(self.btn_mode)
+        if show_single_mode_btn:
+            top_row.addWidget(self.btn_mode)
         top_row.addWidget(self.btn_all)
         top_row.addWidget(self.btn_clear)
         layout.addLayout(top_row)
 
         self._update_display_text()
+
+    def set_items(
+        self,
+        items: list[str],
+        checked_by_default: bool = True,
+        preserve_selection: Optional[set[str]] = None,
+    ) -> None:
+        """Replace dropdown items dynamically while optionally preserving checked items."""
+        self._items = list(items)
+        self.model.blockSignals(True)
+        self.model.clear()
+        for text in self._items:
+            item = QStandardItem(text)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            if preserve_selection is not None:
+                is_chk = text in preserve_selection
+            else:
+                is_chk = checked_by_default
+            item.setData(
+                Qt.CheckState.Checked if is_chk else Qt.CheckState.Unchecked,
+                Qt.ItemDataRole.CheckStateRole,
+            )
+            self.model.appendRow(item)
+        self.model.blockSignals(False)
+        self._update_display_text()
+
+    def total_items(self) -> int:
+        return self.model.rowCount()
 
     def _on_item_pressed(self, index) -> None:
         item = self.model.itemFromIndex(index)
@@ -145,12 +188,14 @@ class MultiSelectLgaWidget(QWidget):
     def _update_display_text(self) -> None:
         sel = self.selected_items()
         total = self.model.rowCount()
-        if len(sel) == 0:
-            text = "None selected — click to choose LGA(s)"
+        if total == 0:
+            text = self._empty_label
+        elif len(sel) == 0:
+            text = f"None selected — click to choose {self._entity_plural}"
         elif len(sel) == total:
-            text = f"All {total} Authorized Katsina LGAs selected"
+            text = self._all_label or f"All {total} {self._entity_plural} selected"
         elif len(sel) <= 3:
             text = ", ".join(sel)
         else:
-            text = f"{', '.join(sel[:2])} +{len(sel) - 2} more ({len(sel)} LGAs)"
+            text = f"{', '.join(sel[:2])} +{len(sel) - 2} more ({len(sel)} {self._entity_plural})"
         self.combo.lineEdit().setText(text)

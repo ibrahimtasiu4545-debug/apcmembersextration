@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -38,7 +38,10 @@ from app.config.constants import (
     WordReportMode,
 )
 from app.config.settings import AppSettings, get_default_data_dir
+from app.core.security import CredentialManager
+from app.extraction.worker import WardFetchWorker, start_worker_thread
 from app.models.job import ExtractionConfig
+from app.storage.database import DatabaseManager
 from app.ui.widgets.multi_select_combo import MultiSelectLgaWidget
 
 
@@ -47,9 +50,20 @@ class ExtractionSetupPage(QWidget):
 
     start_job_requested = Signal(object)  # ExtractionConfig
 
-    def __init__(self, settings: AppSettings) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        db: Optional[DatabaseManager] = None,
+        cred_mgr: Optional[CredentialManager] = None,
+    ) -> None:
         super().__init__()
         self.settings = settings
+        self.db = db
+        self.cred_mgr = cred_mgr
+        self._ward_thread: Optional[QThread] = None
+        self._ward_worker: Optional[WardFetchWorker] = None
+        # Maps display label in ward_selector -> (lga, ward_name)
+        self._ward_item_map: dict[str, tuple[str, str]] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -127,11 +141,43 @@ class ExtractionSetupPage(QWidget):
         self.cmb_state.addItem(TARGET_STATE)
 
         self.lga_selector = MultiSelectLgaWidget(KATSINA_LGAS)
+        self.lga_selector.selection_changed.connect(self._on_lgas_changed)
+
+        # LGA-dependent Ward selector + Live Portal Ward loader
+        ward_container = QWidget()
+        ward_vlay = QVBoxLayout(ward_container)
+        ward_vlay.setContentsMargins(0, 0, 0, 0)
+        ward_vlay.setSpacing(6)
+
+        ward_top = QHBoxLayout()
+        ward_top.setSpacing(8)
+        self.ward_selector = MultiSelectLgaWidget(
+            [],
+            entity_plural="Wards",
+            empty_label="All wards (select specific LGA(s) above to choose wards)",
+            show_single_mode_btn=False,
+        )
+        self.btn_load_wards = QPushButton("Load Wards from Portal")
+        self.btn_load_wards.setProperty("class", "secondary")
+        self.btn_load_wards.setToolTip(
+            "Fetch the live ward list for the selected LGA(s) directly from the APC portal"
+        )
+        self.btn_load_wards.clicked.connect(self._fetch_wards_from_portal)
+        ward_top.addWidget(self.ward_selector, 1)
+        ward_top.addWidget(self.btn_load_wards)
+        ward_vlay.addLayout(ward_top)
+
+        self.lbl_ward_status = QLabel(
+            "Select one or more LGAs to choose specific wards, or leave all wards selected."
+        )
+        self.lbl_ward_status.setStyleSheet("color: #475569; font-size: 11px;")
+        ward_vlay.addWidget(self.lbl_ward_status)
 
         self.ed_wards = QLineEdit()
         self.ed_wards.setPlaceholderText(
-            "Optional: comma-separated ward names (leave blank to extract all wards per selected LGA)"
+            "Optional manual ward names (comma-separated, used only if no wards are checked above)"
         )
+        ward_vlay.addWidget(self.ed_wards)
 
         # Multi-age-group Male/Female quota matrix per Polling Unit
         demo_box = QFrame()
@@ -188,7 +234,7 @@ class ExtractionSetupPage(QWidget):
         form1.addRow("Job Name:", self.ed_job_name)
         form1.addRow("State:", self.cmb_state)
         form1.addRow("Target LGA(s):", self.lga_selector)
-        form1.addRow("Specific Wards:", self.ed_wards)
+        form1.addRow("Target Ward(s):", ward_container)
         form1.addRow("Age & Gender Quotas:", demo_box)
         form1.addRow("Default Gender:", self.cmb_gender)
         scope_lay.addLayout(form1)
@@ -381,6 +427,115 @@ class ExtractionSetupPage(QWidget):
         scroll.setWidget(container)
         outer.addWidget(scroll)
         self._refresh_presets_combo()
+        self._on_lgas_changed(self.lga_selector.selected_items())
+
+    def refresh(self) -> None:
+        self._on_lgas_changed(self.lga_selector.selected_items())
+
+    def _on_lgas_changed(self, selected_lgas: list[str]) -> None:
+        """Reload available wards whenever the selected LGA(s) change."""
+        self._ward_item_map.clear()
+        if not selected_lgas or len(selected_lgas) == len(KATSINA_LGAS):
+            self.ward_selector.set_items([], checked_by_default=True)
+            self.lbl_ward_status.setText(
+                "All 34 LGAs selected — all wards per LGA will be extracted. Select specific LGA(s) to pick individual wards."
+            )
+            return
+
+        if not self.db:
+            self.ward_selector.set_items([], checked_by_default=True)
+            return
+
+        wards_by_lga = self.db.get_wards_for_lgas(selected_lgas)
+        display_items: list[str] = []
+        multi_lga = len(selected_lgas) > 1
+        missing_lgas: list[str] = []
+        for lga in selected_lgas:
+            w_list = wards_by_lga.get(lga, [])
+            if not w_list:
+                missing_lgas.append(lga)
+            for w in w_list:
+                label = f"{lga} — {w}" if multi_lga else w
+                display_items.append(label)
+                self._ward_item_map[label] = (lga, w)
+
+        self.ward_selector.set_items(display_items, checked_by_default=True)
+        if display_items and not missing_lgas:
+            self.lbl_ward_status.setText(
+                f"{len(display_items)} ward(s) loaded for {', '.join(selected_lgas)}. "
+                "Uncheck any wards you do not want to extract."
+            )
+        elif display_items and missing_lgas:
+            self.lbl_ward_status.setText(
+                f"{len(display_items)} cached ward(s) loaded. No cached wards yet for: "
+                f"{', '.join(missing_lgas)} — click 'Load Wards from Portal' to fetch them."
+            )
+        else:
+            self.lbl_ward_status.setText(
+                f"No cached wards yet for {', '.join(selected_lgas)}. "
+                "Click 'Load Wards from Portal' to select specific wards, or start to extract all wards."
+            )
+
+    def _fetch_wards_from_portal(self) -> None:
+        selected_lgas = self.lga_selector.selected_items()
+        if not selected_lgas:
+            QMessageBox.warning(self, "No LGA Selected", "Please select at least one LGA first.")
+            return
+        if len(selected_lgas) > 10:
+            QMessageBox.information(
+                self,
+                "Too Many LGAs",
+                "Please select up to 10 LGAs at a time when loading live wards from the portal.",
+            )
+            return
+        if not self.db or not self.cred_mgr:
+            QMessageBox.warning(self, "Unavailable", "Database or credential manager not configured.")
+            return
+        username = self.settings.portal_username.strip()
+        password = self.cred_mgr.get_password(username) if username else None
+        if not username or not password:
+            QMessageBox.warning(
+                self,
+                "Credentials Missing",
+                "Please save your portal login credentials in Portal Configuration first.",
+            )
+            return
+        if self._ward_thread and self._ward_thread.isRunning():
+            return
+
+        self.btn_load_wards.setEnabled(False)
+        self.btn_load_wards.setText("Loading Wards...")
+        self.lbl_ward_status.setText(f"Fetching live wards from portal for {', '.join(selected_lgas)}...")
+
+        session_path = get_default_data_dir() / "session_state.json"
+        self._ward_worker = WardFetchWorker(
+            db=self.db,
+            session_state_path=session_path,
+            lgas=selected_lgas,
+            login_url=self.settings.login_url,
+            state=self.cmb_state.currentText(),
+            username=username,
+            password=password,
+            headless=self.settings.headless_browser,
+        )
+        self._ward_worker.wards_loaded.connect(self._on_portal_wards_loaded)
+        self._ward_worker.error_occurred.connect(self._on_portal_wards_error)
+        self._ward_thread = start_worker_thread(self._ward_worker)
+
+    def _on_portal_wards_loaded(self, wards_by_lga: dict) -> None:
+        self.btn_load_wards.setEnabled(True)
+        self.btn_load_wards.setText("Load Wards from Portal")
+        self._on_lgas_changed(self.lga_selector.selected_items())
+        total = sum(len(v) for v in wards_by_lga.values())
+        self.lbl_ward_status.setText(
+            f"Loaded {total} live ward(s) from portal. Choose the ward(s) to extract above."
+        )
+
+    def _on_portal_wards_error(self, err: str) -> None:
+        self.btn_load_wards.setEnabled(True)
+        self.btn_load_wards.setText("Load Wards from Portal")
+        self.lbl_ward_status.setText(f"Could not load wards from portal: {err}")
+        QMessageBox.warning(self, "Load Wards Failed", f"Could not load wards from portal:\n{err}")
 
     def _presets_file(self) -> Path:
         return get_default_data_dir() / "extraction_presets.json"
@@ -471,9 +626,25 @@ class ExtractionSetupPage(QWidget):
         self.lga_selector._update_display_text()
 
         # Wards
+        self._on_lgas_changed(self.lga_selector.selected_items())
         if cfg.wards_by_lga:
-            first_wards = next(iter(cfg.wards_by_lga.values()), [])
-            self.ed_wards.setText(", ".join(first_wards))
+            if self.ward_selector.total_items() > 0:
+                wanted: set[str] = set()
+                multi = len(self.lga_selector.selected_items()) > 1
+                for lga_name, w_list in cfg.wards_by_lga.items():
+                    for w in w_list:
+                        wanted.add(f"{lga_name} — {w}" if multi else w)
+                self.ward_selector.model.blockSignals(True)
+                for r in range(self.ward_selector.model.rowCount()):
+                    it = self.ward_selector.model.item(r)
+                    it.setCheckState(
+                        Qt.CheckState.Checked if it.text() in wanted else Qt.CheckState.Unchecked
+                    )
+                self.ward_selector.model.blockSignals(False)
+                self.ward_selector._update_display_text()
+            else:
+                first_wards = next(iter(cfg.wards_by_lga.values()), [])
+                self.ed_wards.setText(", ".join(first_wards))
         else:
             self.ed_wards.clear()
 
@@ -579,10 +750,27 @@ class ExtractionSetupPage(QWidget):
             formats.append(OutputFormat.WORD)
 
         wards_by_lga: dict[str, list[str]] = {}
-        raw_wards = [w.strip() for w in self.ed_wards.text().split(",") if w.strip()]
-        if raw_wards:
-            for lga in selected_lgas:
-                wards_by_lga[lga] = raw_wards
+        if self.ward_selector.total_items() > 0:
+            checked_labels = self.ward_selector.selected_items()
+            if not checked_labels:
+                QMessageBox.warning(
+                    self,
+                    "No Wards Selected",
+                    "Please select at least one Ward from the Target Ward(s) dropdown.",
+                )
+                return None
+            # Only restrict wards_by_lga when user selected a subset (or explicit ward list)
+            if len(checked_labels) < self.ward_selector.total_items():
+                for lbl in checked_labels:
+                    pair = self._ward_item_map.get(lbl)
+                    if pair:
+                        lga_name, ward_name = pair
+                        wards_by_lga.setdefault(lga_name, []).append(ward_name)
+        else:
+            raw_wards = [w.strip() for w in self.ed_wards.text().split(",") if w.strip()]
+            if raw_wards:
+                for lga in selected_lgas:
+                    wards_by_lga[lga] = raw_wards
 
         sample_val = self.spn_sample_limit.value()
         per_pu_val = self.spn_per_pu.value()
@@ -628,6 +816,11 @@ class ExtractionSetupPage(QWidget):
         if not cfg:
             return
         lga_desc = "All 34 Authorized Katsina LGAs" if not cfg.lgas else ", ".join(cfg.lgas)
+        if cfg.wards_by_lga:
+            ward_parts = [f"{l}: {', '.join(ws)}" for l, ws in cfg.wards_by_lga.items()]
+            ward_desc = "; ".join(ward_parts)
+        else:
+            ward_desc = "All Wards in selected LGA(s)"
         limit_desc = f"{cfg.sample_limit} records (Sample Mode)" if cfg.sample_limit else "All matching records"
         pu_desc = (
             f"Up to {cfg.members_per_polling_unit} per Polling Unit in every Ward"
@@ -650,6 +843,7 @@ class ExtractionSetupPage(QWidget):
         self.lbl_summary.setText(
             f"<b>Portal:</b> {cfg.portal_url}<br>"
             f"<b>Geographical Scope:</b> {cfg.state} — {lga_desc}<br>"
+            f"<b>Wards:</b> {ward_desc}<br>"
             f"<b>Demographics:</b> {demo_desc}<br>"
             f"<b>Organization:</b> LGA → Ward → Polling Unit ({pu_desc})<br>"
             f"<b>Selected Fields ({len(cfg.selected_fields)}):</b> {', '.join(cfg.selected_fields)}<br>"

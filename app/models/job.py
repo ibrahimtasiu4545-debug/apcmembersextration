@@ -129,4 +129,31 @@ class FailedRecord:
     error_message: str
     retry_count: int = 0
     resolved: bool = False
+    detail_url: Optional[str] = None
     created_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
+class DuplicateRecord:
+    """Tracks a duplicate Member ID encountered during extraction or reconciliation."""
+
+    job_id: str
+    member_id: str
+    lga: Optional[str]
+    ward: Optional[str]
+    page_number: int = 0
+    occurrence_count: int = 1
+    detected_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
+class LgaReconciliation:
+    """Tracks site-reported totals vs locally extracted counts for an LGA."""
+
+    lga: str
+    site_total: Optional[int] = None
+    extracted_count: int = 0
+    duplicates_count: int = 0
+    unresolved_errors: int = 0
+    ward_totals: dict[str, int] = field(default_factory=dict)
+    last_checked_at: Optional[str] = None

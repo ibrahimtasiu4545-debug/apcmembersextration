@@ -29,10 +29,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config.constants import OutputFormat
+from app.config.constants import OutputFormat, TARGET_STATE
 from app.config.settings import AppSettings
 from app.extraction.engine import ExtractionEngine
 from app.models.job import ExtractionConfig, ExtractionJob
+from app.reporting.master_exporter import MasterExporter
 from app.storage.database import DatabaseManager
 from app.storage.json_store import (
     create_job_bundle_zip,
@@ -134,6 +135,81 @@ class _ReportExportWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _MasterExportWorker(QThread):
+    """Generates Complete Statewide Master Excel, Master Word Summary, or Combined ZIP off the GUI thread."""
+
+    status_changed = Signal(str)
+    progress_changed = Signal(int, str)
+    finished_ok = Signal(str, int)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        exports_root: Path,
+        mode: str,  # "ZIP" | "EXCEL" | "WORD"
+        dest_path: Path,
+    ) -> None:
+        super().__init__()
+        self.db = db
+        self.exports_root = exports_root
+        self.mode = mode
+        self.dest_path = dest_path
+
+    def run(self) -> None:
+        try:
+            exporter = MasterExporter(self.db)
+            if self.mode == "ZIP":
+                staging = self.exports_root / "Master_Complete_State_Report"
+                res = exporter.export_complete_bundle(
+                    dest_zip_path=self.dest_path,
+                    staging_dir=staging,
+                    on_progress=lambda p, m: self.progress_changed.emit(p, m),
+                )
+                mb = self.dest_path.stat().st_size / (1024 * 1024)
+                msg = (
+                    f"Complete {TARGET_STATE} State Excel + Word Bundle saved ({mb:.1f} MB):\n"
+                    f"{self.dest_path}\n\n"
+                    f"Unique Members: {res['total_members']:,} across {res['total_lgas']} LGA(s)\n"
+                    f"With Email: {res['with_email']:,} | With Account No.: {res['with_account']:,}"
+                )
+                self.finished_ok.emit(msg, res["total_members"])
+            elif self.mode == "EXCEL":
+                members = self.db.get_all_unique_members()
+                analytics = exporter.compute_analytics(members)
+                exporter.generate_master_excel(
+                    self.dest_path,
+                    members=members,
+                    analytics=analytics,
+                    on_progress=lambda p, m: self.progress_changed.emit(p, m),
+                )
+                mb = self.dest_path.stat().st_size / (1024 * 1024)
+                msg = (
+                    f"Master Excel Workbook saved ({mb:.1f} MB):\n{self.dest_path}\n\n"
+                    f"Unique Members: {analytics['total_members']:,} across {analytics['total_lgas']} LGA(s)\n"
+                    f"With Email: {analytics['with_email']:,} | With Account No.: {analytics['with_account']:,}"
+                )
+                self.finished_ok.emit(msg, analytics["total_members"])
+            else:
+                members = self.db.get_all_unique_members()
+                analytics = exporter.compute_analytics(members)
+                exporter.generate_master_word_summary(
+                    self.dest_path,
+                    members=members,
+                    analytics=analytics,
+                    on_progress=lambda p, m: self.progress_changed.emit(p, m),
+                )
+                mb = self.dest_path.stat().st_size / (1024 * 1024)
+                msg = (
+                    f"Master Word Summary Report saved ({mb:.1f} MB):\n{self.dest_path}\n\n"
+                    f"Unique Members: {analytics['total_members']:,} across {analytics['total_lgas']} LGA(s)\n"
+                    f"With Email: {analytics['with_email']:,} | With Account No.: {analytics['with_account']:,}"
+                )
+                self.finished_ok.emit(msg, analytics["total_members"])
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ReportsExportsPage(QWidget):
     """Download extracted records, Excel/Word/JSON reports, and historical job bundles."""
 
@@ -161,6 +237,45 @@ class ReportsExportsPage(QWidget):
         subtitle.setWordWrap(True)
         root.addWidget(title)
         root.addWidget(subtitle)
+
+        # Complete Statewide Single Download Card (All Extracted LGAs)
+        master_card = QFrame()
+        master_card.setProperty("class", "card")
+        master_lay = QVBoxLayout(master_card)
+        master_lay.setContentsMargins(16, 14, 16, 14)
+        master_lay.setSpacing(8)
+
+        master_hdr = QLabel(f"Complete Single Download — All Extracted {TARGET_STATE} LGAs (Master Excel & Word)")
+        master_hdr.setProperty("class", "section-title")
+        master_sub = QLabel(
+            "Consolidates every extracted LGA into one deduplicated Master Excel & Word package with Executive Summary, "
+            "LGA & Ward Summaries, Account Numbers, Emails, Phones, INEC IDs, Photos, Demographics, Duplicates & Site Parity."
+        )
+        master_sub.setStyleSheet("color: #475569; font-size: 12px;")
+        master_sub.setWordWrap(True)
+        master_lay.addWidget(master_hdr)
+        master_lay.addWidget(master_sub)
+
+        master_btns = QHBoxLayout()
+        master_btns.setSpacing(10)
+        self.btn_master_zip = QPushButton("Download Complete Excel + Word (.zip)")
+        self.btn_master_zip.setProperty("class", "primary")
+        self.btn_master_zip.clicked.connect(lambda: self._start_master_export("ZIP"))
+
+        self.btn_master_excel = QPushButton("Download Master Excel (.xlsx)")
+        self.btn_master_excel.setProperty("class", "secondary")
+        self.btn_master_excel.clicked.connect(lambda: self._start_master_export("EXCEL"))
+
+        self.btn_master_word = QPushButton("Download Master Word Summary (.docx)")
+        self.btn_master_word.setProperty("class", "secondary")
+        self.btn_master_word.clicked.connect(lambda: self._start_master_export("WORD"))
+
+        master_btns.addWidget(self.btn_master_zip)
+        master_btns.addWidget(self.btn_master_excel)
+        master_btns.addWidget(self.btn_master_word)
+        master_btns.addStretch()
+        master_lay.addLayout(master_btns)
+        root.addWidget(master_card)
 
         # Generator / Filter card
         gen_card = QFrame()
@@ -551,6 +666,9 @@ class ReportsExportsPage(QWidget):
         self._is_busy = busy
         self.btn_gen.setEnabled(not busy)
         self.btn_zip.setEnabled(not busy)
+        self.btn_master_zip.setEnabled(not busy)
+        self.btn_master_excel.setEnabled(not busy)
+        self.btn_master_word.setEnabled(not busy)
         self.btn_download.setEnabled(not busy)
         self.btn_refresh.setEnabled(not busy)
         self.cmb_job.setEnabled(not busy)
@@ -714,6 +832,51 @@ class ReportsExportsPage(QWidget):
             export_mode_meta=mode_meta,
             dest_zip=Path(dest_zip_str),
             regenerate_before_zip=not matches_selection,
+        )
+        self._worker.status_changed.connect(self.lbl_export_status.setText)
+        self._worker.progress_changed.connect(self._on_worker_progress)
+        self._worker.finished_ok.connect(self._on_worker_finished)
+        self._worker.failed.connect(self._on_worker_failed)
+        self._worker.start()
+
+    def _start_master_export(self, mode: str) -> None:
+        if self._is_busy or (self._worker and self._worker.isRunning()):
+            QMessageBox.information(
+                self,
+                "Export In Progress",
+                "Another report generation or download is already running. Please wait for it to finish.",
+            )
+            return
+        if mode == "ZIP":
+            default_path = str(
+                Path.home() / "Downloads" / f"{TARGET_STATE}_State_Complete_Excel_Word_Bundle.zip"
+            )
+            dest_str, _ = QFileDialog.getSaveFileName(
+                self, "Save Complete Excel + Word Bundle (.zip)", default_path, "ZIP Archives (*.zip)"
+            )
+        elif mode == "EXCEL":
+            default_path = str(
+                Path.home() / "Downloads" / f"{TARGET_STATE}_State_Complete_APC_Membership_Report.xlsx"
+            )
+            dest_str, _ = QFileDialog.getSaveFileName(
+                self, "Save Complete Master Excel (.xlsx)", default_path, "Excel Workbooks (*.xlsx)"
+            )
+        else:
+            default_path = str(
+                Path.home() / "Downloads" / f"{TARGET_STATE}_State_Complete_APC_Summary_Report.docx"
+            )
+            dest_str, _ = QFileDialog.getSaveFileName(
+                self, "Save Complete Master Word Summary (.docx)", default_path, "Word Documents (*.docx)"
+            )
+        if not dest_str:
+            return
+
+        self._set_busy(True, f"0% — Building Complete {TARGET_STATE} State {mode} report...")
+        self._worker = _MasterExportWorker(
+            db=self.db,
+            exports_root=Path(self.settings.exports_root_dir),
+            mode=mode,
+            dest_path=Path(dest_str),
         )
         self._worker.status_changed.connect(self.lbl_export_status.setText)
         self._worker.progress_changed.connect(self._on_worker_progress)

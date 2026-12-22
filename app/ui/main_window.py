@@ -23,7 +23,7 @@ from app import __app_name__, __version__
 from app.config.constants import JobStatus
 from app.config.settings import AppSettings, get_default_data_dir
 from app.core.security import CredentialManager
-from app.extraction.worker import ExtractionWorker, start_worker_thread
+from app.extraction.worker import ExtractionWorker, ReconcileResolveWorker, start_worker_thread
 from app.models.job import ExtractionConfig, ExtractionJob
 from app.storage.database import DatabaseManager
 from app.ui.pages.dashboard_page import DashboardPage
@@ -90,7 +90,7 @@ class MainWindow(QMainWindow):
 
         self.page_dashboard = DashboardPage(self.db)
         self.page_portal = PortalConfigPage(self.settings, self.cred_mgr)
-        self.page_setup = ExtractionSetupPage(self.settings)
+        self.page_setup = ExtractionSetupPage(self.settings, db=self.db, cred_mgr=self.cred_mgr)
         self.page_jobs = ExtractionJobsPage(self.db)
         self.page_records = ExtractedRecordsPage(self.db)
         self.page_reports = ReportsExportsPage(self.db, self.settings)
@@ -128,10 +128,19 @@ class MainWindow(QMainWindow):
         # Wire cross-page signals
         self.page_dashboard.new_extraction_requested.connect(lambda: self._switch_page(2))
         self.page_dashboard.open_portal_config_requested.connect(lambda: self._switch_page(1))
+        self.page_dashboard.verify_site_totals_requested.connect(
+            lambda lgas: self._start_reconcile_resolve(lgas, resolve_missing=False)
+        )
+        self.page_dashboard.resolve_missing_requested.connect(
+            lambda lgas: self._start_reconcile_resolve(lgas, resolve_missing=True)
+        )
         self.page_setup.start_job_requested.connect(self._start_new_extraction_job)
         self.page_jobs.pause_requested.connect(self._pause_active_job)
         self.page_jobs.cancel_requested.connect(self._cancel_active_job)
         self.page_jobs.resume_requested.connect(self._resume_job)
+        self.page_jobs.resolve_errors_requested.connect(
+            lambda lgas: self._start_reconcile_resolve(lgas, resolve_missing=True)
+        )
         self.page_history.resume_job_requested.connect(self._resume_job)
 
         self._switch_page(0)
@@ -268,6 +277,65 @@ class MainWindow(QMainWindow):
         if self._worker:
             self._worker.request_cancel()
             self.page_jobs.append_log("Cancellation requested; stopping safely...")
+
+    def _start_reconcile_resolve(self, lgas: list[str], resolve_missing: bool) -> None:
+        if self._worker_thread and self._worker_thread.isRunning():
+            QMessageBox.warning(
+                self,
+                "Task Running",
+                "An extraction or reconciliation task is already running. Pause or wait for it to finish first.",
+            )
+            return
+        creds = self._get_credentials_or_warn()
+        if not creds:
+            return
+        self._switch_page(3)
+        mode_label = "Resolve Errors & Extract Missing" if resolve_missing else "Verify Site Totals"
+        self.page_jobs.append_log(f"--- {mode_label} for {len(lgas)} LGA(s): {', '.join(lgas)} ---")
+        self.page_jobs.set_reconcile_progress(0, f"Starting {mode_label}...")
+
+        session_path = get_default_data_dir() / "session_state.json"
+        worker = ReconcileResolveWorker(
+            db=self.db,
+            exports_root=Path(self.settings.exports_root_dir),
+            session_state_path=session_path,
+            lgas=lgas,
+            login_url=self.settings.login_url,
+            portal_url=self.settings.portal_url,
+            state="Katsina",
+            username=creds[0],
+            password=creds[1],
+            resolve_missing=resolve_missing,
+            headless=self.settings.headless_browser,
+            capture_photos=self.settings.allow_photo_capture,
+        )
+        self._worker = worker
+        worker.progress_changed.connect(self.page_jobs.set_reconcile_progress)
+        worker.log_received.connect(self.page_jobs.append_log)
+        worker.finished.connect(self._on_reconcile_finished)
+        worker.error_occurred.connect(self._on_reconcile_error)
+        self._worker_thread = start_worker_thread(worker)
+
+    def _on_reconcile_finished(self, summary: dict) -> None:
+        self.page_jobs.set_reconcile_progress(100, "Complete")
+        self.page_dashboard.refresh()
+        self.page_records.refresh()
+        self.page_reports.refresh()
+        self.page_history.refresh()
+        QMessageBox.information(
+            self,
+            "Reconciliation Complete",
+            f"LGAs Checked: {summary.get('lgas_checked', 0)}\n"
+            f"Missing Records Recovered: {summary.get('records_recovered', 0):,}\n"
+            f"Errors Resolved: {summary.get('errors_resolved', 0):,}\n"
+            f"Duplicates Found: {summary.get('duplicates_found', 0):,}\n\n"
+            "Check the Dashboard 34-LGA Parity table for exact site vs extracted figures.",
+        )
+
+    def _on_reconcile_error(self, err: str) -> None:
+        self.page_jobs.set_reconcile_progress(100, f"Stopped: {err}")
+        self.page_dashboard.refresh()
+        QMessageBox.warning(self, "Reconciliation Notice", err)
 
     def _on_job_finished(self, job: ExtractionJob) -> None:
         self.page_jobs.bind_job(job)

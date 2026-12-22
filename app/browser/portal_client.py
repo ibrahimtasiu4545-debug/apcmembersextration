@@ -377,6 +377,22 @@ class PortalClient:
                 return True
         return False
 
+    def get_lga_site_total(self, state: str, lga: str) -> Optional[int]:
+        """Select State & LGA (with Ward reset to All) and read the portal's exact total record count."""
+        self.ensure_authenticated()
+        # Reset ward/gender/age filters to All if present so we get the true LGA total
+        for sel_candidates in (self.sel.ward_select, self.sel.gender_select, self.sel.age_group_select):
+            loc = self._first_visible(sel_candidates, timeout_ms=800)
+            if loc:
+                try:
+                    if loc.input_value():
+                        loc.select_option(value="")
+                except Exception:
+                    pass
+        self.apply_filters(state=state, lga=lga, ward=None, gender="", age_group="")
+        _, _, total_records = self.get_pagination_info()
+        return total_records
+
     def get_wards_for_lga(self, state: str, lga: str) -> list[str]:
         """Select State & LGA on the portal and read dynamically loaded Wards."""
         self.ensure_authenticated()

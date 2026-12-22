@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from app.config.constants import JobStatus
-from app.models.job import ExtractionConfig, ExtractionJob, FailedRecord, PageCheckpoint
+from app.models.job import (
+    DuplicateRecord,
+    ExtractionConfig,
+    ExtractionJob,
+    FailedRecord,
+    LgaReconciliation,
+    PageCheckpoint,
+)
 from app.models.member import MemberRecord, utc_now_iso
 
 
@@ -164,6 +171,35 @@ class DatabaseManager:
                     report_locations TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS ward_catalog (
+                    lga TEXT NOT NULL,
+                    ward TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (lga, ward)
+                );
+
+                CREATE TABLE IF NOT EXISTS duplicate_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    lga TEXT DEFAULT '',
+                    ward TEXT DEFAULT '',
+                    page_number INTEGER DEFAULT 0,
+                    occurrence_count INTEGER DEFAULT 1,
+                    detected_at TEXT NOT NULL,
+                    UNIQUE (job_id, member_id, lga, ward),
+                    FOREIGN KEY (job_id) REFERENCES extraction_jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_duplicates_lga ON duplicate_records(lga, ward);
+
+                CREATE TABLE IF NOT EXISTS lga_reconciliation (
+                    lga TEXT PRIMARY KEY,
+                    site_total INTEGER,
+                    ward_totals_json TEXT DEFAULT '{}',
+                    last_checked_at TEXT
+                );
                 """
             )
             # Safe additive migrations for existing DBs
@@ -183,6 +219,13 @@ class DatabaseManager:
                     conn.execute(
                         f"ALTER TABLE extraction_jobs ADD COLUMN {col_name} {col_def}"
                     )
+
+            failed_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(failed_records)").fetchall()
+            }
+            if "detail_url" not in failed_cols:
+                conn.execute("ALTER TABLE failed_records ADD COLUMN detail_url TEXT")
 
     # ---- Job Operations ----
 
@@ -466,15 +509,26 @@ class DatabaseManager:
         Preserves existing non-empty fields on conflict (never overwrites valid data
         with NULL or empty strings). Returns (newly_inserted_count, duplicate_count).
         """
+        inserted, dup_count, _ = self.upsert_members_batch_with_dups(job_id, records)
+        return inserted, dup_count
+
+    def upsert_members_batch_with_dups(
+        self,
+        job_id: str,
+        records: list[MemberRecord],
+    ) -> tuple[int, int, list[MemberRecord]]:
+        """Persist a batch of MemberRecords and also return duplicate MemberRecords encountered."""
         if not records:
-            return 0, 0
+            return 0, 0, []
 
         # Deduplicate within the incoming batch while counting in-batch duplicates
         unique_map: dict[str, MemberRecord] = {}
+        duplicate_recs: list[MemberRecord] = []
         in_batch_dups = 0
         for rec in records:
             if rec.member_id in unique_map:
                 in_batch_dups += 1
+                duplicate_recs.append(rec)
             unique_map[rec.member_id] = rec
 
         unique_records = list(unique_map.values())
@@ -490,6 +544,10 @@ class DatabaseManager:
                     [job_id, *chunk_ids],
                 ).fetchall()
                 existing_ids.update(str(r["member_id"]) for r in rows)
+
+            for rec in unique_records:
+                if rec.member_id in existing_ids:
+                    duplicate_recs.append(rec)
 
             params = [
                 (
@@ -576,7 +634,7 @@ class DatabaseManager:
 
         db_dups = len(existing_ids)
         inserted = len(unique_records) - db_dups
-        return inserted, db_dups + in_batch_dups
+        return inserted, db_dups + in_batch_dups, duplicate_recs
 
     def verify_integrity(self) -> tuple[bool, str]:
         """Run SQLite quick_check to verify database integrity."""
@@ -631,6 +689,69 @@ class DatabaseManager:
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
             return [self._row_to_member(r) for r in rows]
+
+    def get_all_unique_members(self) -> list[MemberRecord]:
+        """Return all extracted members across all jobs, deduplicated by member_id (merging richest fields)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM members
+                ORDER BY detail_extracted DESC, extracted_at DESC
+                """
+            ).fetchall()
+
+        merged: dict[str, MemberRecord] = {}
+        merge_fields = (
+            "first_name",
+            "middle_name",
+            "last_name",
+            "full_name",
+            "title",
+            "gender",
+            "date_of_birth",
+            "marital_status",
+            "phone",
+            "alternate_phone",
+            "email",
+            "address",
+            "occupation",
+            "religion",
+            "tribe",
+            "state",
+            "lga",
+            "ward",
+            "polling_unit",
+            "inec_id",
+            "registration_date",
+            "payment_status",
+            "bank",
+            "account_name",
+            "account_number",
+            "photo_filename",
+            "photo_relative_path",
+            "source_portal",
+        )
+        for r in rows:
+            rec = self._row_to_member(r)
+            existing = merged.get(rec.member_id)
+            if existing is None:
+                merged[rec.member_id] = rec
+            else:
+                for f in merge_fields:
+                    if not getattr(existing, f, None) and getattr(rec, f, None):
+                        setattr(existing, f, getattr(rec, f))
+                if rec.detail_extracted:
+                    existing.detail_extracted = True
+
+        return sorted(
+            merged.values(),
+            key=lambda m: (
+                (m.lga or "").upper(),
+                (m.ward or "").upper(),
+                (m.polling_unit or "").upper(),
+                m.member_id,
+            ),
+        )
 
     @staticmethod
     def _row_to_member(row: sqlite3.Row) -> MemberRecord:
@@ -736,8 +857,8 @@ class DatabaseManager:
                 """
                 INSERT INTO failed_records (
                     job_id, member_id, lga, ward, page_number, stage,
-                    error_message, retry_count, resolved, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_message, retry_count, resolved, detail_url, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     failure.job_id,
@@ -749,21 +870,38 @@ class DatabaseManager:
                     failure.error_message,
                     failure.retry_count,
                     1 if failure.resolved else 0,
+                    failure.detail_url,
                     failure.created_at,
                 ),
             )
 
-    def get_failed_records(self, job_id: Optional[str] = None) -> list[FailedRecord]:
+    def get_failed_records(
+        self,
+        job_id: Optional[str] = None,
+        unresolved_only: bool = False,
+        lga: Optional[str] = None,
+        ward: Optional[str] = None,
+    ) -> list[FailedRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if unresolved_only:
+            clauses.append("resolved = 0")
+        if lga:
+            clauses.append("UPPER(TRIM(lga)) = UPPER(TRIM(?))")
+            params.append(lga)
+        if ward:
+            clauses.append("UPPER(TRIM(ward)) = UPPER(TRIM(?))")
+            params.append(ward)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = "" if job_id else " LIMIT 2000"
         with self._connect() as conn:
-            if job_id:
-                rows = conn.execute(
-                    "SELECT * FROM failed_records WHERE job_id = ? ORDER BY created_at DESC",
-                    (job_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM failed_records ORDER BY created_at DESC LIMIT 500"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM failed_records {where_sql} ORDER BY created_at DESC{limit_sql}",
+                params,
+            ).fetchall()
             return [
                 FailedRecord(
                     job_id=r["job_id"],
@@ -775,10 +913,338 @@ class DatabaseManager:
                     error_message=r["error_message"],
                     retry_count=r["retry_count"],
                     resolved=bool(r["resolved"]),
+                    detail_url=r["detail_url"] if "detail_url" in r.keys() else None,
                     created_at=r["created_at"],
                 )
                 for r in rows
             ]
+
+    def mark_failed_records_resolved(
+        self,
+        member_ids: Optional[list[str]] = None,
+        job_id: Optional[str] = None,
+        lga: Optional[str] = None,
+        ward: Optional[str] = None,
+    ) -> int:
+        """Mark matching unresolved failed_records as resolved. Returns count updated."""
+        clauses: list[str] = ["resolved = 0"]
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if lga:
+            clauses.append("UPPER(TRIM(lga)) = UPPER(TRIM(?))")
+            params.append(lga)
+        if ward:
+            clauses.append("UPPER(TRIM(ward)) = UPPER(TRIM(?))")
+            params.append(ward)
+        total_updated = 0
+        with self._connect() as conn:
+            if member_ids is not None:
+                if not member_ids:
+                    return 0
+                for start in range(0, len(member_ids), 400):
+                    chunk = member_ids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"UPDATE failed_records SET resolved = 1 WHERE {' AND '.join(clauses)} AND member_id IN ({ph})",
+                        [*params, *chunk],
+                    )
+                    total_updated += cur.rowcount
+            else:
+                cur = conn.execute(
+                    f"UPDATE failed_records SET resolved = 1 WHERE {' AND '.join(clauses)}",
+                    params,
+                )
+                total_updated = cur.rowcount
+        return total_updated
+
+    # ---- Ward Catalog, Duplicates & Site Reconciliation ----
+
+    def save_ward_catalog(self, lga: str, wards: list[str]) -> None:
+        clean_lga = lga.strip().upper()
+        if not clean_lga or not wards:
+            return
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO ward_catalog (lga, ward, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(lga, ward) DO UPDATE SET updated_at = excluded.updated_at
+                """,
+                [(clean_lga, w.strip(), now) for w in wards if w and w.strip()],
+            )
+
+    def get_wards_for_lga(self, lga: str) -> list[str]:
+        """Return known wards for an LGA from ward_catalog merged with extracted members."""
+        clean_lga = lga.strip().upper()
+        if not clean_lga:
+            return []
+        wards_set: dict[str, str] = {}
+        with self._connect() as conn:
+            for r in conn.execute(
+                "SELECT ward FROM ward_catalog WHERE UPPER(TRIM(lga)) = ?", (clean_lga,)
+            ).fetchall():
+                w = (r["ward"] or "").strip()
+                if w:
+                    wards_set[w.upper()] = w
+            for r in conn.execute(
+                "SELECT DISTINCT ward FROM members WHERE UPPER(TRIM(lga)) = ? AND ward IS NOT NULL AND TRIM(ward) != ''",
+                (clean_lga,),
+            ).fetchall():
+                w = (r["ward"] or "").strip()
+                if w and w.upper() not in wards_set:
+                    wards_set[w.upper()] = w
+        return sorted(wards_set.values(), key=lambda x: x.upper())
+
+    def get_wards_for_lgas(self, lgas: list[str]) -> dict[str, list[str]]:
+        return {lga: self.get_wards_for_lga(lga) for lga in lgas}
+
+    def record_duplicates(
+        self,
+        job_id: str,
+        duplicates: list[DuplicateRecord],
+    ) -> None:
+        if not duplicates:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO duplicate_records (
+                    job_id, member_id, lga, ward, page_number, occurrence_count, detected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, member_id, lga, ward) DO UPDATE SET
+                    occurrence_count = duplicate_records.occurrence_count + excluded.occurrence_count,
+                    page_number = excluded.page_number,
+                    detected_at = excluded.detected_at
+                """,
+                [
+                    (
+                        d.job_id or job_id,
+                        d.member_id,
+                        (d.lga or "").strip(),
+                        (d.ward or "").strip(),
+                        d.page_number,
+                        max(1, d.occurrence_count),
+                        d.detected_at,
+                    )
+                    for d in duplicates
+                    if d.member_id
+                ],
+            )
+
+    def get_duplicate_records(
+        self,
+        job_id: Optional[str] = None,
+        lga: Optional[str] = None,
+        limit: int = 2000,
+    ) -> list[DuplicateRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if lga:
+            clauses.append("UPPER(TRIM(lga)) = UPPER(TRIM(?))")
+            params.append(lga)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM duplicate_records {where_sql} ORDER BY detected_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [
+                DuplicateRecord(
+                    job_id=r["job_id"],
+                    member_id=r["member_id"],
+                    lga=r["lga"] or None,
+                    ward=r["ward"] or None,
+                    page_number=int(r["page_number"] or 0),
+                    occurrence_count=int(r["occurrence_count"] or 1),
+                    detected_at=r["detected_at"],
+                )
+                for r in rows
+            ]
+
+    def get_duplicate_counts_by_lga_ward(
+        self,
+        job_id: Optional[str] = None,
+    ) -> dict[tuple[str, str], int]:
+        """Return duplicate counts per (UPPER(lga), UPPER(ward)) combining duplicate_records & page_checkpoints."""
+        counts: dict[tuple[str, str], int] = {}
+        with self._connect() as conn:
+            if job_id:
+                cp_rows = conn.execute(
+                    """
+                    SELECT UPPER(TRIM(lga)) AS lga_k, UPPER(TRIM(ward)) AS ward_k,
+                           COALESCE(SUM(duplicates_detected), 0) AS dup_cnt
+                    FROM page_checkpoints
+                    WHERE job_id = ? AND page_number > 0
+                    GROUP BY UPPER(TRIM(lga)), UPPER(TRIM(ward))
+                    """,
+                    (job_id,),
+                ).fetchall()
+                dr_rows = conn.execute(
+                    """
+                    SELECT UPPER(TRIM(lga)) AS lga_k, UPPER(TRIM(ward)) AS ward_k,
+                           COALESCE(SUM(occurrence_count), 0) AS dup_cnt
+                    FROM duplicate_records
+                    WHERE job_id = ?
+                    GROUP BY UPPER(TRIM(lga)), UPPER(TRIM(ward))
+                    """,
+                    (job_id,),
+                ).fetchall()
+            else:
+                cp_rows = conn.execute(
+                    """
+                    SELECT UPPER(TRIM(lga)) AS lga_k, UPPER(TRIM(ward)) AS ward_k,
+                           COALESCE(SUM(duplicates_detected), 0) AS dup_cnt
+                    FROM page_checkpoints
+                    WHERE page_number > 0
+                    GROUP BY UPPER(TRIM(lga)), UPPER(TRIM(ward))
+                    """
+                ).fetchall()
+                dr_rows = conn.execute(
+                    """
+                    SELECT UPPER(TRIM(lga)) AS lga_k, UPPER(TRIM(ward)) AS ward_k,
+                           COALESCE(SUM(occurrence_count), 0) AS dup_cnt
+                    FROM duplicate_records
+                    GROUP BY UPPER(TRIM(lga)), UPPER(TRIM(ward))
+                    """
+                ).fetchall()
+            for r in cp_rows:
+                k = (r["lga_k"] or "", r["ward_k"] or "")
+                counts[k] = max(counts.get(k, 0), int(r["dup_cnt"] or 0))
+            for r in dr_rows:
+                k = (r["lga_k"] or "", r["ward_k"] or "")
+                counts[k] = max(counts.get(k, 0), int(r["dup_cnt"] or 0))
+        return counts
+
+    def save_lga_reconciliation(
+        self,
+        lga: str,
+        site_total: Optional[int],
+        ward_totals: Optional[dict[str, int]] = None,
+    ) -> None:
+        clean_lga = lga.strip().upper()
+        if not clean_lga:
+            return
+        now = utc_now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT site_total, ward_totals_json FROM lga_reconciliation WHERE lga = ?",
+                (clean_lga,),
+            ).fetchone()
+            merged_wards: dict[str, int] = {}
+            if existing and existing["ward_totals_json"]:
+                try:
+                    merged_wards = json.loads(existing["ward_totals_json"])
+                except Exception:
+                    merged_wards = {}
+            if ward_totals:
+                for w, cnt in ward_totals.items():
+                    if w and cnt is not None:
+                        merged_wards[w.strip()] = int(cnt)
+            final_site_total = (
+                int(site_total)
+                if site_total is not None
+                else (existing["site_total"] if existing else None)
+            )
+            conn.execute(
+                """
+                INSERT INTO lga_reconciliation (lga, site_total, ward_totals_json, last_checked_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(lga) DO UPDATE SET
+                    site_total = COALESCE(excluded.site_total, lga_reconciliation.site_total),
+                    ward_totals_json = excluded.ward_totals_json,
+                    last_checked_at = excluded.last_checked_at
+                """,
+                (clean_lga, final_site_total, json.dumps(merged_wards), now),
+            )
+
+    def update_ward_site_total(self, lga: str, ward: str, site_total: int) -> None:
+        if not lga or not ward:
+            return
+        self.save_lga_reconciliation(lga=lga, site_total=None, ward_totals={ward: int(site_total)})
+
+    def get_all_lga_reconciliations(self) -> dict[str, LgaReconciliation]:
+        result: dict[str, LgaReconciliation] = {}
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM lga_reconciliation").fetchall()
+            for r in rows:
+                try:
+                    wt = json.loads(r["ward_totals_json"] or "{}")
+                except Exception:
+                    wt = {}
+                result[str(r["lga"]).strip().upper()] = LgaReconciliation(
+                    lga=r["lga"],
+                    site_total=r["site_total"],
+                    ward_totals=wt if isinstance(wt, dict) else {},
+                    last_checked_at=r["last_checked_at"],
+                )
+        return result
+
+    def get_existing_member_ids(
+        self,
+        lga: Optional[str] = None,
+        ward: Optional[str] = None,
+        job_id: Optional[str] = None,
+    ) -> set[str]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if lga:
+            clauses.append("UPPER(TRIM(lga)) = UPPER(TRIM(?))")
+            params.append(lga)
+        if ward:
+            clauses.append("UPPER(TRIM(ward)) = UPPER(TRIM(?))")
+            params.append(ward)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT member_id FROM members {where_sql}",
+                params,
+            ).fetchall()
+            return {str(r["member_id"]) for r in rows}
+
+    def get_member_counts_by_ward(self, lga: str) -> dict[str, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT UPPER(TRIM(ward)) AS ward_k, COUNT(DISTINCT member_id) AS cnt
+                FROM members
+                WHERE UPPER(TRIM(lga)) = UPPER(TRIM(?)) AND ward IS NOT NULL AND TRIM(ward) != ''
+                GROUP BY UPPER(TRIM(ward))
+                """,
+                (lga,),
+            ).fetchall()
+            return {str(r["ward_k"]): int(r["cnt"]) for r in rows}
+
+    def get_latest_job_id_for_lga(self, lga: str) -> Optional[str]:
+        """Find the most recent extraction job that contains members or config for this LGA."""
+        clean = lga.strip().upper()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT m.job_id
+                FROM members m
+                JOIN extraction_jobs j ON j.job_id = m.job_id
+                WHERE UPPER(TRIM(m.lga)) = ?
+                ORDER BY j.created_at DESC
+                LIMIT 1
+                """,
+                (clean,),
+            ).fetchone()
+            if row:
+                return str(row["job_id"])
+        for job in self.list_jobs(limit=200):
+            if any(l.strip().upper() == clean for l in job.config.lgas):
+                return job.job_id
+        return None
 
     # ---- Reports & Audit Log ----
 
@@ -896,6 +1362,9 @@ class DatabaseManager:
             available_reports = conn.execute(
                 "SELECT COUNT(*) FROM generated_reports"
             ).fetchone()[0]
+            duplicates_detected = conn.execute(
+                "SELECT COALESCE(SUM(duplicates_detected), 0) FROM extraction_jobs"
+            ).fetchone()[0]
 
             return {
                 "records_extracted": int(records_extracted or 0),
@@ -906,10 +1375,11 @@ class DatabaseManager:
                 "failed_records": int(failed_records or 0),
                 "pending_jobs": int(pending_jobs or 0),
                 "available_reports": int(available_reports or 0),
+                "duplicates_detected": int(duplicates_detected or 0),
             }
 
     def get_lga_coverage_summary(self) -> list[dict[str, Any]]:
-        """Reconcile extraction coverage across all 34 authorized Katsina LGAs."""
+        """Reconcile extraction coverage across all 34 authorized Katsina LGAs against site totals."""
         from app.config.constants import KATSINA_LGAS
 
         with self._connect() as conn:
@@ -936,12 +1406,38 @@ class DatabaseManager:
             ).fetchall()
             fail_map = {r["lga_key"]: int(r["fail_cnt"]) for r in fail_rows}
 
+            cp_dup_rows = conn.execute(
+                """
+                SELECT UPPER(TRIM(lga)) AS lga_key,
+                       COALESCE(SUM(duplicates_detected), 0) AS dup_cnt
+                FROM page_checkpoints
+                WHERE page_number > 0 AND lga IS NOT NULL AND lga != ''
+                GROUP BY UPPER(TRIM(lga))
+                """
+            ).fetchall()
+            dup_map = {r["lga_key"]: int(r["dup_cnt"] or 0) for r in cp_dup_rows}
+
+            dr_dup_rows = conn.execute(
+                """
+                SELECT UPPER(TRIM(lga)) AS lga_key,
+                       COALESCE(SUM(occurrence_count), 0) AS dup_cnt
+                FROM duplicate_records
+                WHERE lga IS NOT NULL AND lga != ''
+                GROUP BY UPPER(TRIM(lga))
+                """
+            ).fetchall()
+            for r in dr_dup_rows:
+                k = r["lga_key"]
+                dup_map[k] = max(dup_map.get(k, 0), int(r["dup_cnt"] or 0))
+
             # Check jobs that explicitly targeted each LGA and completed
             completed_lgas: set[str] = set()
             for job in self.list_jobs(limit=500):
                 if job.status in (JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_ERRORS):
                     for l in job.config.lgas:
                         completed_lgas.add(l.strip().upper())
+
+        reconciliations = self.get_all_lga_reconciliations()
 
         summary: list[dict[str, Any]] = []
         for lga in KATSINA_LGAS:
@@ -951,8 +1447,20 @@ class DatabaseManager:
             wards_count = int(m_info.get("wards_count", 0) or 0)
             pu_count = int(m_info.get("pu_count", 0) or 0)
             errors = fail_map.get(key, 0)
+            duplicates = dup_map.get(key, 0)
+            rec = reconciliations.get(key)
+            site_total = rec.site_total if rec else None
+            missing_count: Optional[int] = None
+            if site_total is not None:
+                missing_count = max(0, site_total - unique_members)
 
-            if key in completed_lgas and unique_members > 0:
+            if site_total is not None and unique_members >= site_total and errors == 0:
+                status = "EXACT MATCH"
+            elif errors > 0:
+                status = "HAS ERRORS"
+            elif site_total is not None and unique_members < site_total and unique_members > 0:
+                status = "MISSING RECORDS"
+            elif key in completed_lgas and unique_members > 0:
                 status = "COMPLETED"
             elif unique_members > 0:
                 status = "PARTIAL / IN_PROGRESS"
@@ -966,7 +1474,11 @@ class DatabaseManager:
                     "wards": wards_count,
                     "polling_units": pu_count,
                     "unique_members": unique_members,
+                    "site_total": site_total,
+                    "duplicates": duplicates,
+                    "missing_count": missing_count,
                     "unresolved_errors": errors,
+                    "last_checked_at": rec.last_checked_at if rec else None,
                 }
             )
         return summary

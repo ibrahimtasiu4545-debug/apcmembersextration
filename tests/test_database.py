@@ -228,3 +228,85 @@ def test_get_latest_unfinished_job_prioritizes_running(tmp_path: Path) -> None:
     # Interrupted RUNNING job takes priority over PAUSED
     unfinished = db.get_latest_unfinished_job()
     assert unfinished is not None and unfinished.job_id == "Extraction_Job_005"
+
+
+def test_ward_catalog_duplicates_reconciliation_and_resolve(tmp_path: Path) -> None:
+    from app.models.job import DuplicateRecord
+
+    db = DatabaseManager(tmp_path / "rec.db")
+    cfg = ExtractionConfig(
+        job_name="Katsina Reconcile Test",
+        portal_url="https://apcregistration.com",
+        login_url="https://apcregistration.com/admin/login",
+        lgas=["KATSINA"],
+    )
+    db.create_job(ExtractionJob(job_id="JOB-R1", config=cfg, status=JobStatus.COMPLETED_WITH_ERRORS))
+
+    # Ward catalog merges saved catalog + members table
+    db.save_ward_catalog("KATSINA", ["WAKILIN GABAS I", "WAKILIN KUDU I"])
+    db.upsert_members_batch(
+        "JOB-R1",
+        [
+            MemberRecord(member_id="KT-001", lga="KATSINA", ward="WAKILIN GABAS I"),
+            MemberRecord(member_id="KT-002", lga="KATSINA", ward="WAKILIN YAMMA I"),
+        ],
+    )
+    wards = db.get_wards_for_lga("KATSINA")
+    assert wards == ["WAKILIN GABAS I", "WAKILIN KUDU I", "WAKILIN YAMMA I"]
+
+    # Duplicates tracking via batch + duplicate_records
+    ins, dup_cnt, dup_recs = db.upsert_members_batch_with_dups(
+        "JOB-R1",
+        [
+            MemberRecord(member_id="KT-001", lga="KATSINA", ward="WAKILIN GABAS I"),
+            MemberRecord(member_id="KT-003", lga="KATSINA", ward="WAKILIN GABAS I"),
+        ],
+    )
+    assert ins == 1
+    assert dup_cnt == 1
+    assert len(dup_recs) == 1 and dup_recs[0].member_id == "KT-001"
+
+    db.record_duplicates(
+        "JOB-R1",
+        [DuplicateRecord(job_id="JOB-R1", member_id="KT-001", lga="KATSINA", ward="WAKILIN GABAS I", page_number=2)],
+    )
+    stored_dups = db.get_duplicate_records(job_id="JOB-R1")
+    assert len(stored_dups) == 1
+    assert stored_dups[0].member_id == "KT-001"
+    assert db.get_duplicate_counts_by_lga_ward("JOB-R1")[("KATSINA", "WAKILIN GABAS I")] == 1
+
+    # Reconciliation & error resolution
+    db.save_lga_reconciliation("KATSINA", site_total=4, ward_totals={"WAKILIN GABAS I": 3, "WAKILIN YAMMA I": 1})
+    db.record_failure(
+        FailedRecord(
+            job_id="JOB-R1",
+            member_id="KT-004",
+            lga="KATSINA",
+            ward="WAKILIN GABAS I",
+            page_number=1,
+            stage="NETWORK",
+            error_message="ERR_INTERNET_DISCONNECTED",
+            detail_url="https://apcregistration.com/admin/members/4",
+        )
+    )
+    cov = {x["lga"]: x for x in db.get_lga_coverage_summary()}
+    assert cov["KATSINA"]["site_total"] == 4
+    assert cov["KATSINA"]["unique_members"] == 3
+    assert cov["KATSINA"]["missing_count"] == 1
+    assert cov["KATSINA"]["duplicates"] == 1
+    assert cov["KATSINA"]["unresolved_errors"] == 1
+    assert cov["KATSINA"]["status"] == "HAS ERRORS"
+
+    # Now recover KT-004 and mark resolved -> EXACT MATCH
+    db.upsert_members_batch(
+        "JOB-R1",
+        [MemberRecord(member_id="KT-004", lga="KATSINA", ward="WAKILIN GABAS I")],
+    )
+    resolved_cnt = db.mark_failed_records_resolved(member_ids=["KT-004"], lga="KATSINA")
+    assert resolved_cnt == 1
+
+    cov_after = {x["lga"]: x for x in db.get_lga_coverage_summary()}
+    assert cov_after["KATSINA"]["unique_members"] == 4
+    assert cov_after["KATSINA"]["missing_count"] == 0
+    assert cov_after["KATSINA"]["unresolved_errors"] == 0
+    assert cov_after["KATSINA"]["status"] == "EXACT MATCH"

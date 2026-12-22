@@ -33,6 +33,7 @@ class ExtractionJobsPage(QWidget):
     pause_requested = Signal()
     resume_requested = Signal(str)  # job_id
     cancel_requested = Signal()
+    resolve_errors_requested = Signal(list)  # list[str] of LGAs
 
     def __init__(self, db: DatabaseManager) -> None:
         super().__init__()
@@ -153,11 +154,19 @@ class ExtractionJobsPage(QWidget):
         fail_card.setProperty("class", "card")
         fail_lay = QVBoxLayout(fail_card)
         fail_lay.setContentsMargins(14, 14, 14, 14)
+        fail_hdr = QHBoxLayout()
         fail_title = QLabel("Failed Records")
         fail_title.setProperty("class", "section-title")
-        fail_lay.addWidget(fail_title)
-        self.fail_table = QTableWidget(0, 4)
-        self.fail_table.setHorizontalHeaderLabels(["Member ID", "LGA / Ward", "Stage", "Error"])
+        fail_hdr.addWidget(fail_title)
+        fail_hdr.addStretch()
+        self.btn_resolve_failed = QPushButton("Resolve Errors & Missing")
+        self.btn_resolve_failed.setProperty("class", "primary")
+        self.btn_resolve_failed.clicked.connect(self._on_resolve_failed_clicked)
+        fail_hdr.addWidget(self.btn_resolve_failed)
+        fail_lay.addLayout(fail_hdr)
+
+        self.fail_table = QTableWidget(0, 5)
+        self.fail_table.setHorizontalHeaderLabels(["Member ID", "LGA / Ward", "Stage", "Status", "Error"])
         self.fail_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.fail_table.verticalHeader().setVisible(False)
         fail_lay.addWidget(self.fail_table)
@@ -273,7 +282,32 @@ class ExtractionJobsPage(QWidget):
             self.fail_table.setItem(r, 0, QTableWidgetItem(f.member_id or "—"))
             self.fail_table.setItem(r, 1, QTableWidgetItem(f"{f.lga or ''} / {f.ward or ''}"))
             self.fail_table.setItem(r, 2, QTableWidgetItem(f.stage))
-            self.fail_table.setItem(r, 3, QTableWidgetItem(f.error_message))
+            self.fail_table.setItem(r, 3, QTableWidgetItem("Resolved" if f.resolved else "Unresolved"))
+            self.fail_table.setItem(r, 4, QTableWidgetItem(f.error_message))
+
+    def _on_resolve_failed_clicked(self) -> None:
+        lgas: list[str] = []
+        if self._active_job_id:
+            failures = self.db.get_failed_records(self._active_job_id, unresolved_only=True)
+            lgas = sorted({f.lga for f in failures if f.lga})
+            if not lgas:
+                job = self.db.get_job(self._active_job_id)
+                if job and job.config.lgas:
+                    lgas = list(job.config.lgas)
+                elif job and job.current_lga:
+                    lgas = [job.current_lga]
+        if not lgas:
+            all_unres = self.db.get_failed_records(unresolved_only=True)
+            lgas = sorted({f.lga for f in all_unres if f.lga})
+        if lgas:
+            self.resolve_errors_requested.emit(lgas)
+
+    def set_reconcile_progress(self, pct: int, message: str) -> None:
+        self.lbl_job_header.setText(f"Reconciliation & Error Resolution — {message}")
+        self.progress_bar.setValue(pct)
+        self.progress_bar.setFormat(f"{pct}%")
+        self.btn_pause.setEnabled(pct < 100)
+        self.btn_cancel.setEnabled(pct < 100)
 
     def _update_elapsed_display(self) -> None:
         if not self._active_job_id:

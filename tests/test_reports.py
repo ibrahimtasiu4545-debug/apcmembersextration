@@ -91,6 +91,30 @@ def test_json_excel_word_reports_generation(tmp_path: Path) -> None:
     assert any("Wakilin Arewa" in name for name in wb.sheetnames)
     assert any("Sarkin Yara" in name for name in wb.sheetnames)
 
+    # Verify Summary sheet includes Site Total, Duplicates Detected, and Parity Status
+    summary_ws = wb["Summary"]
+    summary_labels = {
+        summary_ws.cell(row=r, column=1).value: summary_ws.cell(row=r, column=2).value
+        for r in range(1, summary_ws.max_row + 1)
+    }
+    assert "Site Total (Portal)" in summary_labels
+    assert "Duplicates Detected" in summary_labels
+    assert "Site Parity Status" in summary_labels
+
+    # Verify LGA & Ward Summary sheet includes Site Total, Duplicates Found, Missing, Match Status
+    lw_ws = wb["LGA & Ward Summary"]
+    lw_headers = [lw_ws.cell(row=1, column=c).value for c in range(1, 9)]
+    assert lw_headers == [
+        "LGA",
+        "Ward",
+        "Polling Units",
+        "Site Total",
+        "Extracted",
+        "Duplicates Found",
+        "Missing / Variance",
+        "Match Status",
+    ]
+
     # Word (both aggregate + batched individual profiles + index)
     word_files = WordReporter().generate(job, members, dirs["word"], dirs["root"])
     assert len(word_files) >= 3
@@ -417,3 +441,78 @@ def test_progress_callbacks_and_db_only_config(tmp_path: Path) -> None:
         on_progress=lambda p, _m: zip_events.append(p),
     )
     _assert_progress(zip_events)
+
+
+def test_master_exporter_complete_excel_word_and_zip(tmp_path: Path) -> None:
+    import zipfile
+
+    from app.reporting.master_exporter import MasterExporter
+    from app.storage.database import DatabaseManager
+
+    db = DatabaseManager(tmp_path / "master.db")
+    cfg = ExtractionConfig(
+        job_name="Statewide Test",
+        portal_url="https://apcregistration.com",
+        login_url="https://apcregistration.com/admin/login",
+        lgas=["KATSINA", "DAURA"],
+    )
+    db.create_job(ExtractionJob(job_id="JOB-M1", config=cfg, status=JobStatus.COMPLETED))
+    db.upsert_members_batch(
+        "JOB-M1",
+        [
+            MemberRecord(
+                member_id="KT-1",
+                full_name="Musa Bello",
+                gender="Male",
+                date_of_birth="1995-04-10",
+                phone="08031111111",
+                email="musa@example.com",
+                bank="First Bank",
+                account_name="Musa Bello",
+                account_number="3012345678",
+                inec_id="90F5B1234567890",
+                lga="KATSINA",
+                ward="WAKILIN GABAS I",
+                polling_unit="PU 01",
+                photo_filename="KT-1.jpg",
+            ),
+            MemberRecord(
+                member_id="DR-1",
+                full_name="Aisha Sani",
+                gender="Female",
+                date_of_birth="1985-08-20",
+                phone="08032222222",
+                lga="DAURA",
+                ward="SARKIN YARA",
+                polling_unit="PU 02",
+            ),
+        ],
+    )
+    db.save_lga_reconciliation("KATSINA", site_total=1, ward_totals={"WAKILIN GABAS I": 1})
+
+    exporter = MasterExporter(db)
+    dest_zip = tmp_path / "Katsina_Complete.zip"
+    res = exporter.export_complete_bundle(dest_zip, tmp_path / "staging")
+
+    assert res["total_members"] == 2
+    assert res["total_lgas"] == 2
+    assert res["with_email"] == 1
+    assert res["with_account"] == 1
+    assert dest_zip.exists()
+
+    with zipfile.ZipFile(dest_zip, "r") as zf:
+        names = sorted(zf.namelist())
+    assert len(names) == 2
+    assert any(n.endswith(".xlsx") for n in names)
+    assert any(n.endswith(".docx") for n in names)
+
+    wb = openpyxl.load_workbook(res["excel_path"])
+    assert "Executive Summary" in wb.sheetnames
+    assert "LGA Summary" in wb.sheetnames
+    assert "LGA & Ward Summary" in wb.sheetnames
+    assert "With Account & Email" in wb.sheetnames
+    assert "KATSINA" in wb.sheetnames
+    assert "DAURA" in wb.sheetnames
+
+    doc = Document(str(res["word_path"]))
+    assert len(doc.tables) >= 4
