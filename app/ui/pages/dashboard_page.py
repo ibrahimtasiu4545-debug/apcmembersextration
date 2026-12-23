@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -140,21 +141,23 @@ class DashboardPage(QWidget):
 
         btn_verify = QPushButton("Verify Site Totals")
         btn_verify.setProperty("class", "secondary")
-        btn_verify.setToolTip(
-            "Check exact site figures for selected LGA(s) (or all extracted LGAs if none selected)"
-        )
+        btn_verify.setToolTip("Select LGA(s) in the table to verify their exact site figures")
         btn_verify.clicked.connect(self._on_verify_site_totals)
 
-        btn_resolve = QPushButton("Resolve Errors & Missing")
+        btn_resolve = QPushButton("Resolve Errors && Missing")
         btn_resolve.setProperty("class", "primary")
         btn_resolve.setToolTip(
-            "Scan selected LGA(s) (or all LGAs with errors/missing records) and extract missing items until matching site figures"
+            "Select an LGA in the table (or pick one) to resolve its errors and extract missing records"
         )
         btn_resolve.clicked.connect(self._on_resolve_missing)
 
         cov_hdr.addWidget(btn_verify)
         cov_hdr.addWidget(btn_resolve)
         cov_layout.addLayout(cov_hdr)
+
+        cov_hint = QLabel("Select an LGA row below to verify or resolve that specific LGA's errors and missing records.")
+        cov_hint.setStyleSheet("color: #64748B; font-size: 11px;")
+        cov_layout.addWidget(cov_hint)
 
         self.cov_table = QTableWidget(0, 7)
         self.cov_table.setHorizontalHeaderLabels(
@@ -182,33 +185,65 @@ class DashboardPage(QWidget):
     def _on_verify_site_totals(self) -> None:
         selected = self._selected_lgas_from_table()
         if not selected:
-            selected = [x["lga"] for x in self._last_coverage if x["unique_members"] > 0]
-        if not selected:
-            QMessageBox.information(
+            candidates = [x for x in self._last_coverage if x["unique_members"] > 0]
+            if not candidates:
+                QMessageBox.information(
+                    self,
+                    "Select an LGA",
+                    "Please select an LGA row in the table first to verify its site total.",
+                )
+                return
+            labels = [
+                f"{x['lga']}  (Extracted: {x['unique_members']:,}, Errors: {x['unresolved_errors']})"
+                for x in candidates
+            ]
+            choice, ok = QInputDialog.getItem(
                 self,
-                "No Extracted LGAs",
-                "Select one or more LGAs in the table (or extract an LGA first) to verify site totals.",
+                "Select LGA to Verify",
+                "Choose the LGA to verify against the portal:",
+                labels,
+                0,
+                False,
             )
-            return
+            if not ok or not choice:
+                return
+            selected = [choice.split("  (")[0].strip()]
         self.verify_site_totals_requested.emit(selected)
 
     def _on_resolve_missing(self) -> None:
         selected = self._selected_lgas_from_table()
         if not selected:
-            selected = [
-                x["lga"]
+            candidates = [
+                x
                 for x in self._last_coverage
                 if x["unresolved_errors"] > 0
                 or (x["missing_count"] is not None and x["missing_count"] > 0)
                 or x["status"] in ("HAS ERRORS", "MISSING RECORDS", "PARTIAL / IN_PROGRESS")
             ]
-        if not selected:
-            QMessageBox.information(
+            if not candidates:
+                QMessageBox.information(
+                    self,
+                    "Select an LGA",
+                    "No LGAs currently have errors or missing records. Click an LGA row in the table if you want to check it.",
+                )
+                return
+            labels = []
+            for x in candidates:
+                miss_part = f", Missing: {x['missing_count']:,}" if x["missing_count"] is not None else ""
+                labels.append(
+                    f"{x['lga']}  (Errors: {x['unresolved_errors']}{miss_part}, Extracted: {x['unique_members']:,})"
+                )
+            choice, ok = QInputDialog.getItem(
                 self,
-                "Nothing to Resolve",
-                "No LGAs with errors or missing records found. Select specific LGA(s) in the table to force a reconciliation check.",
+                "Select LGA to Resolve",
+                "Select ONE LGA to resolve its errors and extract missing records:",
+                labels,
+                0,
+                False,
             )
-            return
+            if not ok or not choice:
+                return
+            selected = [choice.split("  (")[0].strip()]
         self.resolve_missing_requested.emit(selected)
 
     def refresh(self) -> None:

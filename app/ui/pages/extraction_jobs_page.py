@@ -11,7 +11,9 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -159,7 +161,7 @@ class ExtractionJobsPage(QWidget):
         fail_title.setProperty("class", "section-title")
         fail_hdr.addWidget(fail_title)
         fail_hdr.addStretch()
-        self.btn_resolve_failed = QPushButton("Resolve Errors & Missing")
+        self.btn_resolve_failed = QPushButton("Resolve Errors && Missing")
         self.btn_resolve_failed.setProperty("class", "primary")
         self.btn_resolve_failed.clicked.connect(self._on_resolve_failed_clicked)
         fail_hdr.addWidget(self.btn_resolve_failed)
@@ -299,8 +301,22 @@ class ExtractionJobsPage(QWidget):
         if not lgas:
             all_unres = self.db.get_failed_records(unresolved_only=True)
             lgas = sorted({f.lga for f in all_unres if f.lga})
-        if lgas:
-            self.resolve_errors_requested.emit(lgas)
+        if not lgas:
+            QMessageBox.information(self, "No Errors Found", "There are no unresolved LGA errors to fix.")
+            return
+        if len(lgas) > 1:
+            choice, ok = QInputDialog.getItem(
+                self,
+                "Select LGA to Resolve",
+                "Select ONE LGA to resolve its errors and missing records:",
+                lgas,
+                0,
+                False,
+            )
+            if not ok or not choice:
+                return
+            lgas = [choice]
+        self.resolve_errors_requested.emit(lgas)
 
     def set_reconcile_progress(self, pct: int, message: str) -> None:
         self.lbl_job_header.setText(f"Reconciliation & Error Resolution — {message}")
