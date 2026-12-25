@@ -27,6 +27,7 @@ from app.extraction.worker import ExtractionWorker, ReconcileResolveWorker, star
 from app.models.job import ExtractionConfig, ExtractionJob
 from app.storage.database import DatabaseManager
 from app.ui.pages.dashboard_page import DashboardPage
+from app.ui.pages.data_matching_page import DataMatchingPage
 from app.ui.pages.extracted_records_page import ExtractedRecordsPage
 from app.ui.pages.extraction_history_page import ExtractionHistoryPage
 from app.ui.pages.extraction_jobs_page import ExtractionJobsPage
@@ -94,6 +95,7 @@ class MainWindow(QMainWindow):
         self.page_jobs = ExtractionJobsPage(self.db)
         self.page_records = ExtractedRecordsPage(self.db)
         self.page_reports = ReportsExportsPage(self.db, self.settings)
+        self.page_matching = DataMatchingPage(self.db, self.settings)
         self.page_history = ExtractionHistoryPage(self.db)
         self.page_settings = SettingsPage(self.db, self.settings)
 
@@ -104,6 +106,7 @@ class MainWindow(QMainWindow):
             ("Extraction Jobs", self.page_jobs),
             ("Extracted Records", self.page_records),
             ("Download Records", self.page_reports),
+            ("Data Matching", self.page_matching),
             ("Extraction History", self.page_history),
             ("Settings", self.page_settings),
         ]

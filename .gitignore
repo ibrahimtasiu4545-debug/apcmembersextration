@@ -21,6 +21,8 @@ session_state.json
 
 # Exported membership records, photos, and reports
 APC_Membership_Exports/
+DATA MATCHING/
+*_APC_Matched_Report.xlsx
 
 # IDE / OS
 .vscode/

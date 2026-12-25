@@ -531,20 +531,35 @@ class MasterExporter:
         # 4. Duplicates Summary Sheet (if any duplicates exist)
         if analytics["total_duplicates"] > 0 or analytics["dup_records"]:
             ws_dup = wb.create_sheet(title=_safe_sheet_title("Duplicates Summary", used_titles))
+            ws_dup.append([self._wo_cell(ws_dup, f"DUPLICATES SUMMARY ({analytics['total_duplicates']:,} Total Duplicate Occurrences)", self.TITLE_FONT)])
+            ws_dup.append([])
+            # Section A: Per-LGA & Ward Duplicate Breakdown (from checkpoints + duplicate_records)
             ws_dup.append([
                 self._wo_cell(ws_dup, h, self.HEADER_FONT, self.HEADER_FILL)
-                for h in ("Job ID", "Member ID", "LGA", "Ward", "Page", "Occurrences", "Detected At")
+                for h in ("LGA", "Ward", "Duplicates Detected")
             ])
-            for d in analytics["dup_records"]:
+            dup_lw = self.db.get_duplicate_counts_by_lga_ward()
+            for (lga_k, ward_k), d_cnt in sorted(dup_lw.items()):
+                if d_cnt > 0:
+                    ws_dup.append([lga_k or "—", ward_k or "—", d_cnt])
+            # Section B: Individual Duplicate Member IDs (when recorded)
+            if analytics["dup_records"]:
+                ws_dup.append([])
+                ws_dup.append([self._wo_cell(ws_dup, "RECORDED DUPLICATE MEMBER IDs", self.SECTION_FONT)])
                 ws_dup.append([
-                    d.job_id,
-                    d.member_id,
-                    d.lga or "—",
-                    d.ward or "—",
-                    d.page_number,
-                    d.occurrence_count,
-                    d.detected_at,
+                    self._wo_cell(ws_dup, h, self.HEADER_FONT, self.HEADER_FILL)
+                    for h in ("Job ID", "Member ID", "LGA", "Ward", "Page", "Occurrences", "Detected At")
                 ])
+                for d in analytics["dup_records"]:
+                    ws_dup.append([
+                        d.job_id,
+                        d.member_id,
+                        d.lga or "—",
+                        d.ward or "—",
+                        d.page_number,
+                        d.occurrence_count,
+                        d.detected_at,
+                    ])
 
         # 5. Members With Account Number or Email Sheet
         if on_progress:
@@ -849,6 +864,15 @@ class MasterExporter:
             ],
             ward_tbl_rows,
         )
+
+        # Section 5: Duplicates Breakdown (if any duplicates detected)
+        dup_lw = {k: v for k, v in self.db.get_duplicate_counts_by_lga_ward().items() if v > 0}
+        if dup_lw:
+            _add_section_heading(f"5. Duplicates Found Breakdown ({analytics['total_duplicates']:,} Total)")
+            _add_styled_table(
+                ["LGA", "Ward", "Duplicates Detected"],
+                [[lga_k or "—", ward_k or "—", f"{cnt:,}"] for (lga_k, ward_k), cnt in sorted(dup_lw.items())],
+            )
 
         if on_progress:
             on_progress(95, f"Saving {output_path.name}...")

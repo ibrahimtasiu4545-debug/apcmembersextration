@@ -200,6 +200,20 @@ class DatabaseManager:
                     ward_totals_json TEXT DEFAULT '{}',
                     last_checked_at TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS match_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_files TEXT NOT NULL,
+                    file_count INTEGER DEFAULT 1,
+                    scope_lga TEXT DEFAULT 'All Extracted LGAs',
+                    total_uploaded INTEGER DEFAULT 0,
+                    matched_count INTEGER DEFAULT 0,
+                    possible_count INTEGER DEFAULT 0,
+                    unmatched_count INTEGER DEFAULT 0,
+                    match_rate REAL DEFAULT 0.0,
+                    report_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # Safe additive migrations for existing DBs
@@ -1331,6 +1345,55 @@ class DatabaseManager:
                 "SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ---- Data Matching History ----
+
+    def record_match_history(
+        self,
+        source_files: list[str],
+        scope_lga: str,
+        total_uploaded: int,
+        matched_count: int,
+        possible_count: int,
+        unmatched_count: int,
+        report_path: str,
+    ) -> int:
+        match_rate = round((matched_count / max(1, total_uploaded)) * 100.0, 1)
+        files_label = ", ".join(source_files)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO match_history (
+                    source_files, file_count, scope_lga, total_uploaded,
+                    matched_count, possible_count, unmatched_count,
+                    match_rate, report_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    files_label,
+                    len(source_files),
+                    scope_lga or "All Extracted LGAs",
+                    int(total_uploaded),
+                    int(matched_count),
+                    int(possible_count),
+                    int(unmatched_count),
+                    match_rate,
+                    report_path,
+                    utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_match_history(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM match_history ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_match_history(self, entry_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM match_history WHERE id = ?", (entry_id,))
 
     # ---- Dashboard Metrics (100% live DB-backed, never hardcoded) ----
 
