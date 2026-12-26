@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -31,6 +32,11 @@ from PySide6.QtWidgets import (
 
 from app.config.constants import KATSINA_LGAS
 from app.config.settings import AppSettings
+from app.matching.lga_formatter import (
+    discover_matched_lga_files,
+    export_all_lgas_formatted_zip,
+    export_formatted_lga_workbook,
+)
 from app.matching.matcher import (
     ColumnMapping,
     MatchReport,
@@ -138,6 +144,69 @@ class _ExportMatchWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _FormattedLgaExportWorker(QThread):
+    """Exports 2-sheet formatted LGA matched Excel (or All-LGAs ZIP) off the GUI thread."""
+
+    progress_changed = Signal(int, str)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        mode: str,  # "SINGLE" | "ALL_ZIP"
+        lga_files: dict[str, Path],
+        dest_path: Path,
+        max_per_pu: int,
+        selected_lga: str = "",
+        staging_dir: Optional[Path] = None,
+    ) -> None:
+        super().__init__()
+        self.db = db
+        self.mode = mode
+        self.lga_files = dict(lga_files)
+        self.dest_path = dest_path
+        self.max_per_pu = max_per_pu
+        self.selected_lga = selected_lga
+        self.staging_dir = staging_dir
+
+    def run(self) -> None:
+        try:
+            if self.mode == "SINGLE":
+                src = self.lga_files[self.selected_lga]
+                self.progress_changed.emit(15, f"Formatting {self.selected_lga} (Complete + Max {self.max_per_pu}/PU)...")
+                res = export_formatted_lga_workbook(
+                    lga_name=self.selected_lga,
+                    source_path=src,
+                    output_path=self.dest_path,
+                    max_per_pu=self.max_per_pu,
+                    db=self.db,
+                )
+                self.progress_changed.emit(100, f"{self.selected_lga} ready.")
+                self.finished_ok.emit(
+                    f"Saved {self.selected_lga} formatted workbook to:\n{self.dest_path}\n\n"
+                    f"Sheet 1 (Complete Matches): {res['complete_count']:,} members ({res['emails_count']:,} with Email)\n"
+                    f"Sheet 2 (Max {self.max_per_pu} Per PU): {res['capped_count']:,} members"
+                )
+            else:
+                staging = self.staging_dir or (self.dest_path.parent / "_lga_formatted_staging")
+                res = export_all_lgas_formatted_zip(
+                    lga_files=self.lga_files,
+                    dest_zip=self.dest_path,
+                    staging_dir=staging,
+                    max_per_pu=self.max_per_pu,
+                    db=self.db,
+                    on_progress=lambda p, m: self.progress_changed.emit(p, m),
+                )
+                self.finished_ok.emit(
+                    f"Saved {res['lga_count']} formatted LGA workbooks to:\n{self.dest_path}\n\n"
+                    f"Total Complete Matches: {res['total_complete']:,}\n"
+                    f"Total Max {self.max_per_pu}/PU Selected: {res['total_capped']:,}"
+                )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class DataMatchingPage(QWidget):
     """Upload one or multiple LGA Excel/CSV lists to match against APC members and download history reports."""
 
@@ -152,6 +221,7 @@ class DataMatchingPage(QWidget):
         self._last_report: Optional[MatchReport] = None
         self._last_auto_saved_path: Optional[Path] = None
         self._history_entries: list[dict] = []
+        self._discovered_lga_files: dict[str, Path] = {}
         self._worker: Optional[QThread] = None
         self._build_ui()
         self.refresh()
@@ -176,6 +246,60 @@ class DataMatchingPage(QWidget):
         subtitle.setWordWrap(True)
         root.addWidget(title)
         root.addWidget(subtitle)
+
+        # Quick Formatted LGA Download Card (Complete Matches + Max 14/PU from DATA MATCHING folder)
+        fmt_card = QFrame()
+        fmt_card.setProperty("class", "card")
+        fmt_lay = QVBoxLayout(fmt_card)
+        fmt_lay.setContentsMargins(16, 12, 16, 12)
+        fmt_lay.setSpacing(8)
+
+        fmt_hdr = QLabel("Quick Download — Select Matched LGA (2 Sheets: Complete Matches + Max 14/PU)")
+        fmt_hdr.setProperty("class", "section-title")
+        fmt_sub = QLabel(
+            "Automatically reads matched LGA files in 'DATA MATCHING' (including files from your other machine) and "
+            "exports combined Matched + Possible members with S/N, APC Member ID, NAME, Gender, DOB, INEC ID, LGA, WARD, PU, APC Polling Unit, Phone, Account, Bank & Email."
+        )
+        fmt_sub.setStyleSheet("color: #475569; font-size: 11.5px;")
+        fmt_sub.setWordWrap(True)
+        fmt_lay.addWidget(fmt_hdr)
+        fmt_lay.addWidget(fmt_sub)
+
+        fmt_row = QHBoxLayout()
+        fmt_row.setSpacing(8)
+
+        self.cmb_ready_lga = QComboBox()
+        self.cmb_ready_lga.setMinimumWidth(260)
+
+        self.spn_max_pu = QSpinBox()
+        self.spn_max_pu.setRange(1, 500)
+        self.spn_max_pu.setValue(14)
+        self.spn_max_pu.setFixedWidth(72)
+
+        self.btn_dl_lga = QPushButton("Download Selected LGA (.xlsx)")
+        self.btn_dl_lga.setProperty("class", "primary")
+        self.btn_dl_lga.setMinimumHeight(34)
+        self.btn_dl_lga.clicked.connect(self._download_selected_formatted_lga)
+
+        self.btn_dl_all_lgas = QPushButton("Download All LGAs (.zip)")
+        self.btn_dl_all_lgas.setProperty("class", "secondary")
+        self.btn_dl_all_lgas.setMinimumHeight(34)
+        self.btn_dl_all_lgas.clicked.connect(self._download_all_formatted_lgas_zip)
+
+        self.btn_refresh_lgas = QPushButton("Refresh LGAs")
+        self.btn_refresh_lgas.setProperty("class", "secondary")
+        self.btn_refresh_lgas.setMinimumHeight(34)
+        self.btn_refresh_lgas.clicked.connect(self._refresh_discovered_lgas)
+
+        fmt_row.addWidget(QLabel("Select LGA:"))
+        fmt_row.addWidget(self.cmb_ready_lga, 1)
+        fmt_row.addWidget(QLabel("Max / PU:"))
+        fmt_row.addWidget(self.spn_max_pu)
+        fmt_row.addWidget(self.btn_dl_lga)
+        fmt_row.addWidget(self.btn_dl_all_lgas)
+        fmt_row.addWidget(self.btn_refresh_lgas)
+        fmt_lay.addLayout(fmt_row)
+        root.addWidget(fmt_card)
 
         # Upload & Configuration Card
         cfg_card = QFrame()
@@ -362,7 +486,8 @@ class DataMatchingPage(QWidget):
         return w
 
     def refresh(self) -> None:
-        """Reload persistent Matching History table from SQLite."""
+        """Reload persistent Matching History table and scan DATA MATCHING for available LGAs."""
+        self._refresh_discovered_lgas()
         self._history_entries = self.db.list_match_history(limit=200)
         self.tabs.setTabText(3, f"Matching History ({len(self._history_entries)})")
         self.tbl_history.setRowCount(len(self._history_entries))
@@ -534,12 +659,102 @@ class DataMatchingPage(QWidget):
             ward_col=self.cmb_col_ward.currentData() or None,
         )
 
+    def _refresh_discovered_lgas(self) -> None:
+        search_dirs = [
+            Path.cwd() / "DATA MATCHING",
+            self._exports_root() / "Data_Matching_Reports",
+        ]
+        prev = self.cmb_ready_lga.currentData() or ""
+        self._discovered_lga_files = discover_matched_lga_files(search_dirs)
+        self.cmb_ready_lga.blockSignals(True)
+        self.cmb_ready_lga.clear()
+        if not self._discovered_lga_files:
+            self.cmb_ready_lga.addItem("No matched LGA files found in DATA MATCHING/", "")
+        else:
+            for lga, p in sorted(self._discovered_lga_files.items()):
+                self.cmb_ready_lga.addItem(f"{lga}  ({p.name})", lga)
+            if prev:
+                idx = self.cmb_ready_lga.findData(prev)
+                if idx >= 0:
+                    self.cmb_ready_lga.setCurrentIndex(idx)
+        self.cmb_ready_lga.blockSignals(False)
+        has_any = bool(self._discovered_lga_files)
+        self.btn_dl_lga.setEnabled(has_any)
+        self.btn_dl_all_lgas.setEnabled(has_any)
+
+    def _download_selected_formatted_lga(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        lga = self.cmb_ready_lga.currentData()
+        if not lga or lga not in self._discovered_lga_files:
+            QMessageBox.information(self, "No LGA Selected", "Select an LGA from the dropdown first.")
+            return
+        max_pu = self.spn_max_pu.value()
+        default_name = f"{lga.replace(' ', '_')}_APC_Matched_Complete_and_Max{max_pu}.xlsx"
+        dest_str, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Save Formatted {lga} Matches",
+            str(Path.home() / "Downloads" / default_name),
+            "Excel Workbooks (*.xlsx)",
+        )
+        if not dest_str:
+            return
+        self._set_busy(True, f"0% — Formatting {lga} (Complete + Max {max_pu}/PU)...")
+        self._worker = _FormattedLgaExportWorker(
+            db=self.db,
+            mode="SINGLE",
+            lga_files=self._discovered_lga_files,
+            dest_path=Path(dest_str),
+            max_per_pu=max_pu,
+            selected_lga=lga,
+        )
+        self._worker.progress_changed.connect(self._on_progress)
+        self._worker.finished_ok.connect(self._on_formatted_export_finished)
+        self._worker.failed.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _download_all_formatted_lgas_zip(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        if not self._discovered_lga_files:
+            return
+        max_pu = self.spn_max_pu.value()
+        default_name = f"All_{len(self._discovered_lga_files)}_LGAs_APC_Matched_Complete_and_Max{max_pu}.zip"
+        dest_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save All Formatted LGA Matches (.zip)",
+            str(Path.home() / "Downloads" / default_name),
+            "ZIP Archives (*.zip)",
+        )
+        if not dest_str:
+            return
+        self._set_busy(True, f"0% — Formatting all {len(self._discovered_lga_files)} LGAs...")
+        self._worker = _FormattedLgaExportWorker(
+            db=self.db,
+            mode="ALL_ZIP",
+            lga_files=self._discovered_lga_files,
+            dest_path=Path(dest_str),
+            max_per_pu=max_pu,
+            staging_dir=self._exports_root() / "Data_Matching_Formatted",
+        )
+        self._worker.progress_changed.connect(self._on_progress)
+        self._worker.finished_ok.connect(self._on_formatted_export_finished)
+        self._worker.failed.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_formatted_export_finished(self, message: str) -> None:
+        self._set_busy(False, "Formatted LGA download complete.")
+        QMessageBox.information(self, "Download Complete", message)
+
     def _set_busy(self, busy: bool, status: str = "") -> None:
         self.btn_upload.setEnabled(not busy)
         self.btn_add_files.setEnabled(not busy)
         self.btn_clear_files.setEnabled(not busy)
         self.btn_run.setEnabled(not busy and bool(self._file_paths))
         self.btn_export.setEnabled(not busy and self._last_report is not None)
+        self.btn_dl_lga.setEnabled(not busy and bool(self._discovered_lga_files))
+        self.btn_dl_all_lgas.setEnabled(not busy and bool(self._discovered_lga_files))
+        self.btn_refresh_lgas.setEnabled(not busy)
         self.progress_bar.setVisible(busy)
         self.lbl_status.setVisible(busy or bool(status))
         self.lbl_status.setText(status)

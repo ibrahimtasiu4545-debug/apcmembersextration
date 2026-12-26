@@ -197,3 +197,64 @@ def test_multi_file_matching_and_match_history(tmp_path: Path) -> None:
 
     db.delete_match_history(entry_id)
     assert db.list_match_history() == []
+
+
+def test_lga_formatter_two_sheets_and_max_14_per_pu(tmp_path: Path) -> None:
+    from app.matching.lga_formatter import (
+        FORMATTED_HEADERS,
+        discover_matched_lga_files,
+        export_formatted_lga_workbook,
+    )
+
+    src_dir = tmp_path / "DATA MATCHING"
+    src_dir.mkdir()
+    matched_xlsx = src_dir / "BATAGARAWA_APC_Matched_Report.xlsx"
+
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Matched Members"
+    headers = [
+        "S/N", "NAME", "LGA", "WARD", "PU", "PHONE NUMBER", "ACCOUNT NUMBER", "BANK NAME",
+        "APC Member ID", "APC Gender", "APC Date of Birth", "APC Email", "APC INEC ID", "APC Polling Unit",
+    ]
+    ws_m.append(headers)
+    # 12 confirmed in PU 001 + 2 confirmed in PU 002
+    for i in range(1, 13):
+        ws_m.append([
+            i, f"CONFIRMED {i}", "BATAGARAWA", "AJIWA", "001", f"0803000{i:04d}", f"300000{i:04d}", "FIRST BANK",
+            f"APC-{i:04d}", "Male", "1990-01-01", f"user{i}@example.com" if i == 1 else "", f"INEC-{i}", "PU ONE",
+        ])
+    for i in range(13, 15):
+        ws_m.append([
+            i, f"CONFIRMED {i}", "BATAGARAWA", "AJIWA", "002", f"0803000{i:04d}", f"300000{i:04d}", "OPAY",
+            f"APC-{i:04d}", "Female", "1992-02-02", "", f"INEC-{i}", "PU TWO",
+        ])
+
+    ws_p = wb.create_sheet(title="Possible Matches (Review)")
+    ws_p.append(headers)
+    # 5 possible in PU 001 -> total in PU 001 = 17, so Max 14 Per PU must keep 12 confirmed + 2 possible = 14
+    for i in range(15, 20):
+        ws_p.append([
+            i, f"POSSIBLE {i}", "BATAGARAWA", "AJIWA", "001", f"0804000{i:04d}", f"400000{i:04d}", "UBA",
+            f"APC-{i:04d}", "Male", "1995-05-05", "", f"INEC-{i}", "PU ONE",
+        ])
+    wb.save(str(matched_xlsx))
+
+    discovered = discover_matched_lga_files([src_dir])
+    assert "BATAGARAWA" in discovered
+
+    out_xlsx = tmp_path / "BATAGARAWA_Formatted.xlsx"
+    res = export_formatted_lga_workbook("BATAGARAWA", discovered["BATAGARAWA"], out_xlsx, max_per_pu=14)
+    assert res["complete_count"] == 19
+    assert res["capped_count"] == 16  # 14 from PU 001 + 2 from PU 002
+    assert res["emails_count"] == 1
+
+    wb_out = openpyxl.load_workbook(out_xlsx)
+    assert wb_out.sheetnames == ["Complete Matches", "Max 14 Per PU"]
+    s1 = wb_out["Complete Matches"]
+    s2 = wb_out["Max 14 Per PU"]
+    assert [s1.cell(1, c).value for c in range(1, 15)] == FORMATTED_HEADERS
+    assert [s2.cell(1, c).value for c in range(1, 15)] == FORMATTED_HEADERS
+    assert s1.max_row == 20  # header + 19 rows
+    assert s2.max_row == 17  # header + 16 rows
+    assert s1.cell(2, 14).value == "user1@example.com"
